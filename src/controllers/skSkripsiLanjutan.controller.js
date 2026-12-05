@@ -18,6 +18,7 @@ const {
 const {
   generateSuratKeputusanSkripsiFTI,
 } = require("../services/generateSuratKeputusanSkripsiFTI.js");
+const { regenerateCompletedKartu } = require("./skripsiConsultation.controller");
 
 // Seminar Bisnis Digital → Skripsi bridge (pengajuan_sk_skripsi_lanjutan):
 // WAITING_KAPRODI → (Kaprodi forwards) → WAITING_SEKRETARIAT → (Sekretariat issues SK Skripsi) → COMPLETED.
@@ -398,6 +399,11 @@ exports.issue = async (req, res, next) => {
         row.id,
       ],
     );
+
+    // Bab 5 may already be accepted (Bab 4–5 run in parallel with this SK): its Kartu Penulisan Skripsi
+    // was printed with the SK Penulisan Skripsi number/date blank, so print it again with them, before
+    // the Sidang Skripsi draft picks the kartu up below.
+    await regenerateCompletedKartu(conn, skripsiId, req.user.id);
 
     const [[skripsiDraft]] = await conn.query(
       `SELECT id FROM pengajuan_sidang

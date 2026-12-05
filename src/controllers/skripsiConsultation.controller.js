@@ -284,10 +284,23 @@ async function fetchKartuExtra(queryable, kartuId, skripsiId) {
     );
   }
 
+  // The Bab 1–3 card of a Seminar is printed before the Seminar → Skripsi bridge exists and carries the
+  // SK Penulisan Proposal. Once the bridge exists the card is the Bab 1–5 Kartu Penulisan Skripsi, which
+  // carries the SK Penulisan Skripsi (number and date), left blank until Sekretariat issues it;
+  // issuing it regenerates a finished card (regenerateCompletedKartu). Decided 2026-12-04.
+  const [[bridge]] = await queryable.query(
+    `SELECT status, nomor_surat, completed_at
+     FROM pengajuan_sk_skripsi_lanjutan WHERE skripsi_id = ? LIMIT 1`,
+    [skripsiId],
+  );
+  const issuedSkSkripsi = bridge?.status === "COMPLETED" ? bridge : null;
+  const nomorSk = bridge ? (issuedSkSkripsi?.nomor_surat ?? "") : (skRow?.nomor_surat ?? "");
+  const skDate = bridge ? issuedSkSkripsi?.completed_at : skRow?.verified_at;
+
   return {
     fakultasNama: psRow?.fakultas_nama ?? "",
-    nomorSk: skRow?.nomor_surat ?? "",
-    tanggalMulai: skRow?.verified_at ? formatKartuDate(skRow.verified_at) : "",
+    nomorSk,
+    tanggalMulai: skDate ? formatKartuDate(skDate) : "",
     tanggalSelesaiProposal,
     kaprodiNama,
     kaprodiSignature,
@@ -452,6 +465,23 @@ async function storeFinalKartu(conn, kartuId, prepared, generatedByUserId) {
   );
   return { kartuId, fileName: prepared.fileName };
 }
+
+// Re-renders a finished (Bab 1–5) kartu inside the caller's transaction, e.g. when the SK Penulisan
+// Skripsi of an ex-Seminar record is issued after Bab 5 was accepted, so the card prints that SK.
+// Returns null when the kartu isn't finished yet (the Bab 5 acceptance will print the SK itself).
+async function regenerateCompletedKartu(conn, skripsiId, generatedByUserId) {
+  const [[kartu]] = await conn.query(
+    `SELECT * FROM kartu_konsultasi_skripsi
+     WHERE skripsi_id = ? AND is_completed = 1 LIMIT 1 FOR UPDATE`,
+    [skripsiId],
+  );
+  if (!kartu) return null;
+  const logs = await getKartuLogs(conn, kartu.id);
+  const extra = await fetchKartuExtra(conn, kartu.id, skripsiId);
+  const rendered = await renderFinalKartu(conn, kartu, logs, extra);
+  return storeFinalKartu(conn, kartu.id, rendered, generatedByUserId);
+}
+exports.regenerateCompletedKartu = regenerateCompletedKartu;
 
 exports.initKartu = async (req, res, next) => {
   const conn = await db.getConnection();
