@@ -61,12 +61,12 @@ async function getSignatureProfile(userId, roles = []) {
     try {
       signatureImage = await getStaffSignature(db, staffUserId);
     } catch (err) {
-      // Ambiguous name match: show the reason on the profile instead of failing the request
+      // Ambiguous name match: adding a signature in SIMIKO won't fix it, so the profile says so
       if (err.statusCode !== 409) throw err;
       return {
         hasSignature: false,
         signatureImage: null,
-        source: "SIMIKO",
+        source: "SIMIKO_CONFLICT",
         canManage: false,
         manageMessage: err.message,
       };
@@ -111,7 +111,7 @@ async function getSignatureProfile(userId, roles = []) {
 async function rejectLocalSignatureManagement(req, res) {
   const profile = await getSignatureProfile(req.user.id, req.user.roles);
   if (!profile) {
-    res.status(404).json({ ok: false, message: "User not found" });
+    res.status(404).json({ ok: false, message: "Akun tidak ditemukan." });
     return true;
   }
   if (!profile.canManage) {
@@ -161,7 +161,7 @@ exports.getMySignature = async (req, res, next) => {
   try {
     const profile = await getSignatureProfile(req.user.id, req.user.roles);
     if (!profile) {
-      return res.status(404).json({ ok: false, message: "User not found" });
+      return res.status(404).json({ ok: false, message: "Akun tidak ditemukan." });
     }
     return res.json({
       ok: true,
@@ -180,14 +180,14 @@ exports.upsertMySignature = async (req, res, next) => {
     if (!signatureImage || !String(signatureImage).trim()) {
       return res
         .status(400)
-        .json({ ok: false, message: "signatureImage is required" });
+        .json({ ok: false, message: "Tanda tangan wajib diisi." });
     }
 
     const buf = decodeSignatureToBuffer(signatureImage);
     if (!buf || buf.length === 0) {
       return res
         .status(400)
-        .json({ ok: false, message: "signatureImage is not a valid base64 image" });
+        .json({ ok: false, message: "Gambar tanda tangan tidak valid. Gambar ulang tanda tangan Anda." });
     }
 
     await db.query(
@@ -195,7 +195,7 @@ exports.upsertMySignature = async (req, res, next) => {
       [String(signatureImage), req.user.id],
     );
 
-    return res.json({ ok: true, data: { message: "Signature saved." } });
+    return res.json({ ok: true, data: { message: "Tanda tangan tersimpan." } });
   } catch (err) {
     next(err);
   }
@@ -209,7 +209,7 @@ exports.deleteMySignature = async (req, res, next) => {
       `UPDATE users SET signature_image = NULL WHERE id = ?`,
       [req.user.id],
     );
-    return res.json({ ok: true, data: { message: "Signature deleted." } });
+    return res.json({ ok: true, data: { message: "Tanda tangan dihapus." } });
   } catch (err) {
     next(err);
   }
