@@ -1,12 +1,16 @@
-/* The margin lives on @page, not on .page, so every page of a long consultation log keeps it. */
+/* The margin lives on @page, not on .page, so every page of a long consultation log keeps it.
+   Chromium clips whatever leaves the @page area, so .page holds back part of the 2cm margin as
+   padding: room for the raised crest (top) and the table's outer borders (sides). */
 @page {
   size: 8.5in 13in;
-  margin: 2cm;
+  margin: 1.6cm 1.9cm 2cm;
 }
 
 * { box-sizing: border-box; }
 
 html, body { margin: 0; padding: 0; }
+
+.page { padding: 0.4cm 0.1cm 0; }
 
 body {
   color: #000;
@@ -112,13 +116,16 @@ h2 {
 .consultation-table th:nth-child(3),
 .consultation-table td:nth-child(3) { width: 18.95%; }
 
+/* Fits the widest date, "30 September 2026", on one line. */
+.consultation-table td:nth-child(1) { font-size: 10.5pt; white-space: nowrap; }
+
 .consultation-table thead { display: table-header-group; }
 
 .consultation-table tbody tr { height: 11mm; break-inside: avoid; }
 
 .consultation-signature {
   display: block;
-  max-width: 35mm;
+  max-width: 100%;
   max-height: 10mm;
   margin: 0 auto;
 }
@@ -149,4 +156,4 @@ h2 {
   transform: translateY(-2mm);
 }
 
-.consultation-signature { width: 35mm; height: 10mm; object-fit: contain; mix-blend-mode: multiply; }
+.consultation-signature { width: 31mm; height: 10mm; object-fit: contain; mix-blend-mode: multiply; }
