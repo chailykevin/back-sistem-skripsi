@@ -1252,6 +1252,7 @@ const LIST_SELECT = `
     sk.status,
     sk.catatan_sekretariat,
     sk.submitted_at,
+    sk.updated_at,
     sk.verified_at,
     sk.completed_at,
     sk.created_at,
