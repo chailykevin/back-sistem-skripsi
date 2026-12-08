@@ -68,22 +68,47 @@ function startOfDay(value) {
   return d;
 }
 
-async function loadPipelineData(programStudiIds) {
-  const [mahasiswaRows] = await db.query(
-    // is_active = 0: the SIMIKO sync deactivated the account (no Skripsi/Seminar in this term's KRS).
-    `SELECT m.npm, m.nama, m.tahap_tugas_akhir,
-            (SELECT MAX(u.is_active) FROM users u WHERE u.npm = m.npm) AS is_active
-     FROM mahasiswa m
-     WHERE m.program_studi_id IN (?)`,
-    [programStudiIds],
+const MAHASISWA_COLUMNS = `m.npm, m.nama, m.tahap_tugas_akhir,
+            (SELECT MAX(u.is_active) FROM users u WHERE u.npm = m.npm) AS is_active`;
+const OUTLINE_COLUMNS = `id, npm, status, pembimbing1_nidn, pembimbing2_nidn, created_at, updated_at,
+            cohort_tahun_akademik, cohort_periode_akademik`;
+
+// Scoped by programStudiIds (Kaprodi), or by a lecturer's NIDN: then only the students the lecturer
+// supervises (on the outline or on its skripsi), with every outline of theirs so a newer one is seen.
+async function loadScope(programStudiIds, pembimbingNidn) {
+  if (!pembimbingNidn) {
+    const [mahasiswaRows] = await db.query(
+      // is_active = 0: the SIMIKO sync deactivated the account (no Skripsi/Seminar in this term's KRS).
+      `SELECT ${MAHASISWA_COLUMNS}
+       FROM mahasiswa m
+       WHERE m.program_studi_id IN (?)`,
+      [programStudiIds],
+    );
+    const [outlineRows] = await db.query(
+      `SELECT ${OUTLINE_COLUMNS}
+       FROM outline
+       WHERE program_studi_id IN (?)`,
+      [programStudiIds],
+    );
+    return { mahasiswaRows, outlineRows, matchedOutlineIds: null };
+  }
+  const [matched] = await db.query(
+    `SELECT o.id, o.npm
+     FROM outline o
+     WHERE o.pembimbing1_nidn = ? OR o.pembimbing2_nidn = ?
+        OR o.id IN (SELECT s.outline_id FROM skripsi s WHERE s.pembimbing1_nidn = ? OR s.pembimbing2_nidn = ?)`,
+    [pembimbingNidn, pembimbingNidn, pembimbingNidn, pembimbingNidn],
   );
-  const [outlineRows] = await db.query(
-    `SELECT id, npm, status, pembimbing1_nidn, pembimbing2_nidn, created_at, updated_at,
-            cohort_tahun_akademik, cohort_periode_akademik
-     FROM outline
-     WHERE program_studi_id IN (?)`,
-    [programStudiIds],
-  );
+  const matchedOutlineIds = new Set(matched.map((r) => r.id));
+  const npms = [...new Set(matched.map((r) => r.npm))];
+  if (npms.length === 0) return { mahasiswaRows: [], outlineRows: [], matchedOutlineIds };
+  const [mahasiswaRows] = await db.query(`SELECT ${MAHASISWA_COLUMNS} FROM mahasiswa m WHERE m.npm IN (?)`, [npms]);
+  const [outlineRows] = await db.query(`SELECT ${OUTLINE_COLUMNS} FROM outline WHERE npm IN (?)`, [npms]);
+  return { mahasiswaRows, outlineRows, matchedOutlineIds };
+}
+
+async function loadPipelineData(programStudiIds, pembimbingNidn = null) {
+  const { mahasiswaRows, outlineRows, matchedOutlineIds } = await loadScope(programStudiIds, pembimbingNidn);
   const latestOutlineByNpm = latestByKey(outlineRows, "npm");
   const tahapByNpm = new Map(mahasiswaRows.map((m) => [m.npm, m.tahap_tugas_akhir]));
   // Every outline, not just the latest per student: a cohort keeps the attempts that ended in
@@ -95,6 +120,8 @@ async function loadPipelineData(programStudiIds) {
     tahapByNpm,
     latestOutlineByNpm,
     outlineRows,
+    matchedOutlineIds,
+    kaprodiWord: "Anda",
     disposisiByOutlineId: new Map(),
     kartuOutlineByOutlineId: new Map(),
     outlineStagesByKartu: new Map(),
@@ -131,7 +158,7 @@ async function loadPipelineData(programStudiIds) {
   for (const r of kartuOutlineRows) data.kartuOutlineByOutlineId.set(r.outline_id, r);
   if (kartuOutlineRows.length > 0) {
     const [stageRows] = await db.query(
-      `SELECT id, kartu_konsultasi_outline_id, stage, current_status, updated_at
+      `SELECT id, kartu_konsultasi_outline_id, stage, pembimbing_nidn, current_status, updated_at
        FROM konsultasi_outline_stage
        WHERE kartu_konsultasi_outline_id IN (?)`,
       [kartuOutlineRows.map((r) => r.id)],
@@ -168,7 +195,7 @@ async function loadPipelineData(programStudiIds) {
     for (const r of kartuSkripsiRows) data.kartuSkripsiBySkripsiId.set(r.skripsi_id, r);
     if (kartuSkripsiRows.length > 0) {
       const [stageRows] = await db.query(
-        `SELECT id, kartu_konsultasi_skripsi_id, chapter_group, stage, current_status, updated_at
+        `SELECT id, kartu_konsultasi_skripsi_id, chapter_group, stage, pembimbing_nidn, current_status, updated_at
          FROM konsultasi_skripsi_stage
          WHERE kartu_konsultasi_skripsi_id IN (?)`,
         [kartuSkripsiRows.map((r) => r.id)],
@@ -270,7 +297,8 @@ async function loadPipelineData(programStudiIds) {
 
 function resolveOutlinePosition(outline, data, today) {
   const npm = outline.npm;
-  const dosen = (nidn) => (nidn ? { type: "DOSEN", name: data.dosenNames.get(nidn) ?? nidn } : null);
+  const you = data.kaprodiWord ?? "Anda";
+  const dosen = (nidn) => (nidn ? { type: "DOSEN", name: data.dosenNames.get(nidn) ?? nidn, nidn } : null);
   const unit = (name) => ({ type: "UNIT", name });
   const at = (stage, waitingOn, detail, lastActionAt, extra = {}) => ({
     stage,
@@ -325,7 +353,7 @@ function resolveOutlinePosition(outline, data, today) {
           href: outlineConsultHref,
         });
       }
-      return at("KONSULTASI_OUTLINE", "MAHASISWA", `${label} · belum unggah revisi`, stageRow.updated_at, {
+      return at("KONSULTASI_OUTLINE", "MAHASISWA", `${label} · ${activeStatus === "NEED_REVISION" ? "belum unggah revisi" : "belum unggah"}`, stageRow.updated_at, {
         href: outlineConsultHref,
       });
     }
@@ -333,7 +361,7 @@ function resolveOutlinePosition(outline, data, today) {
     if (disposisi) {
       const disposisiHref = `/kaprodi/pengajuan-outline/pengajuan-disposisi-pembimbing/${disposisi.id}`;
       if (disposisi.status === "SUBMITTED") {
-        return at("DISPOSISI", "KAPRODI", "Menunggu review Anda", disposisi.updated_at, {
+        return at("DISPOSISI", "KAPRODI", `Menunggu review ${you}`, disposisi.updated_at, {
           href: `${disposisiHref}/review`,
           action: "disposisi",
         });
@@ -351,7 +379,7 @@ function resolveOutlinePosition(outline, data, today) {
 
     const outlineHref = `/kaprodi/pengajuan-outline/outlines/${outline.id}`;
     if (outline.status === "SUBMITTED") {
-      return at("OUTLINE", "KAPRODI", "Menunggu review Anda", outline.updated_at, {
+      return at("OUTLINE", "KAPRODI", `Menunggu review ${you}`, outline.updated_at, {
         href: `${outlineHref}/review`,
         action: "outline",
       });
@@ -379,7 +407,7 @@ function resolveOutlinePosition(outline, data, today) {
   const seminarFinished = sidang?.jenis === SEMINAR && Boolean(lanjutan);
   const skSkripsiPending = Boolean(lanjutan) && lanjutan.status !== "COMPLETED";
   const skSkripsiNote = skSkripsiPending
-    ? ` · SK Penulisan Skripsi ${lanjutan.status === "WAITING_SEKRETARIAT" ? "menunggu Sekretariat" : "menunggu Anda"}`
+    ? ` · SK Penulisan Skripsi ${lanjutan.status === "WAITING_SEKRETARIAT" ? "menunggu Sekretariat" : `menunggu ${you}`}`
     : "";
   // Only once the SK is what blocks Pengajuan Sidang Skripsi does the student sit in the SK column.
   const skSkripsiStage = () => {
@@ -390,7 +418,7 @@ function resolveOutlinePosition(outline, data, today) {
         href: lanjutanHref,
       });
     }
-    return at("SK_SKRIPSI", "KAPRODI", "Menunggu Anda meneruskan ke Sekretariat", lanjutan.created_at, {
+    return at("SK_SKRIPSI", "KAPRODI", `Menunggu ${you} meneruskan ke Sekretariat`, lanjutan.created_at, {
       href: lanjutanHref,
       action: "skSkripsiLanjutan",
     });
@@ -444,13 +472,13 @@ function resolveOutlinePosition(outline, data, today) {
       });
     }
     if (pengajuanSidang.status === "WAITING_FOR_DISPOSISI") {
-      return at("PENGAJUAN_SIDANG", "KAPRODI", `${pre}Menunggu disposisi Anda${ujianUlang}`, pengajuanSidang.updated_at, {
+      return at("PENGAJUAN_SIDANG", "KAPRODI", `${pre}Menunggu disposisi ${you}${ujianUlang}`, pengajuanSidang.updated_at, {
         href: `${href}/disposisi`,
         action: "disposisiSidang",
       });
     }
     if (psk?.status === "SUBMITTED") {
-      return at("PENGAJUAN_SIDANG", "KAPRODI", `${pre}Menunggu review Anda${ujianUlang}`, psk.updated_at, {
+      return at("PENGAJUAN_SIDANG", "KAPRODI", `${pre}Menunggu review ${you}${ujianUlang}`, psk.updated_at, {
         href,
         action: "sidang",
       });
@@ -574,7 +602,7 @@ function resolveOutlinePosition(outline, data, today) {
       href: skripsiConsultHref,
     });
   }
-  return at("KONSULTASI_SKRIPSI", "MAHASISWA", `${CHAPTER_LABELS[chapterGroup]} · belum unggah revisi${skSkripsiNote}`, stageRow.updated_at, {
+  return at("KONSULTASI_SKRIPSI", "MAHASISWA", `${CHAPTER_LABELS[chapterGroup]} · ${activeStatus === "NEED_REVISION" ? "belum unggah revisi" : "belum unggah"}${skSkripsiNote}`, stageRow.updated_at, {
     href: skripsiConsultHref,
   });
 }
@@ -614,6 +642,7 @@ async function getPipeline(programStudiIds, term = null) {
     const position = resolveOutlinePosition(outline, data, today);
     if (!position) continue;
     const { lastActionAt, scheduledAt, ...rest } = position;
+    rest.holders = rest.holders.map(({ nidn, ...holder }) => holder);
     // At least 1: a cohort can be newer than SIMIKO's active term when SIMIKO lags behind.
     const semester = cohort ? Math.max(1, semesterKe(cohort, refTerm)) : null;
     students.push({
@@ -871,4 +900,14 @@ async function getRecap(programStudiIds, term) {
   return { stages: STAGE_KEYS.map((stage) => ({ stage, ...counts[stage] })) };
 }
 
-module.exports = { getPipeline, getRecap, getCohorts };
+module.exports = {
+  getPipeline,
+  getRecap,
+  getCohorts,
+  loadPipelineData,
+  resolveOutlinePosition,
+  jalurOf,
+  startOfDay,
+  DAY_MS,
+  STAGE_KEYS,
+};

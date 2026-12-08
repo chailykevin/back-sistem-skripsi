@@ -101,6 +101,9 @@ app.use("/", studentDashboardRoutes);
 const lecturerPendingActionsRoutes = require("./routes/lecturerPendingActions.routes");
 app.use("/", lecturerPendingActionsRoutes);
 
+const lecturerDashboardRoutes = require("./routes/lecturerDashboard.routes");
+app.use("/", lecturerDashboardRoutes);
+
 const sekretariatPendingActionsRoutes = require("./routes/sekretariatPendingActions.routes");
 app.use("/", sekretariatPendingActionsRoutes);
 

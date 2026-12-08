@@ -1599,7 +1599,7 @@ exports.getLecturerSidang = async (req, res, next) => {
     }
 
     const whereStatus = status ? `AND s.status = ?` : "";
-    const params = [nidn, nidn, nidn, nidn, nidn, nidn, nidn, nidn, nidn, nidn];
+    const params = Array(14).fill(nidn);
     if (status) params.push(status);
 
     const [rows] = await db.query(
@@ -1653,7 +1653,7 @@ exports.getLecturerSidang = async (req, res, next) => {
       )
       ${whereStatus}
       ORDER BY s.created_at DESC`,
-      [...params, nidn, nidn, nidn, nidn],
+      params,
     );
 
     return res.json({ ok: true, data: rows });
