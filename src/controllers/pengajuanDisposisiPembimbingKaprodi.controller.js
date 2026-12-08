@@ -6,8 +6,13 @@ const path = require("path");
 const {
   generateFormulirPengajuanDisposisiPembimbingSkripsiFTI,
 } = require("../services/generateFormulirPengajuanDisposisiPembimbingSkripsiFTI.js");
-const { assertSignatures } = require("../utils/signature");
+const {
+  generateFormPengajuanTopikSeminarFTI,
+} = require("../services/generateFormPengajuanTopikSeminarFTI.js");
+const { assertSignatures, getStaffSignature } = require("../utils/signature");
+const { getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity");
 const { BULAN_ID } = require("../utils/dates");
+const { SEMINAR_SYARAT, isSeminarTahap } = require("../services/topikSeminar.service");
 
 const toBit = (v, fallback = 0) => (v === undefined ? fallback : v ? 1 : 0);
 
@@ -16,7 +21,7 @@ function formatDateId(date) {
   return `${d.getDate()} ${BULAN_ID[d.getMonth()]} ${d.getFullYear()}`;
 }
 
-function buildFormulirFileName(npm, namaMahasiswa) {
+function buildFormulirFileName(npm, namaMahasiswa, documentName) {
   const safeNpm = String(npm ?? "")
     .trim()
     .replace(/[^\w.-]+/g, "_");
@@ -24,7 +29,44 @@ function buildFormulirFileName(npm, namaMahasiswa) {
     .trim()
     .replace(/[^\w\s.-]+/g, "")
     .replace(/\s+/g, " ");
-  return `${safeNpm} - ${safeNama} - Formulir Pengajuan Disposisi Pembimbing.pdf`;
+  return `${safeNpm} - ${safeNama} - ${documentName}.pdf`;
+}
+
+// Form Pengajuan Topik Seminar Bisnis Digital: no proposed pembimbing, five Kaprodi syarat.
+async function generateFormTopikSeminarDoc(rd, { catatan, kaprodiSignature }) {
+  const outputBuffer = await generateFormPengajuanTopikSeminarFTI({
+    mahasiswa: {
+      npm: rd.npm,
+      nama: rd.nama_mahasiswa,
+      programStudi: rd.program_studi_nama,
+      nomorHp: rd.no_hp,
+      judulDiajukan: rd.judul_skripsi,
+    },
+    pengajuan: {
+      perluSuratPengantar: Boolean(rd.perlu_surat_pengantar),
+      namaPerusahaan: rd.nama_perusahaan ?? "",
+      alamatPerusahaan: rd.alamat_perusahaan ?? "",
+      syarat: {
+        ktm: Boolean(rd.syarat_ktm),
+        dataPerkembanganAkademik: Boolean(rd.syarat_transkrip),
+        sksMin: Boolean(rd.syarat_sks_min),
+        simulasiBisnis: Boolean(rd.syarat_simulasi_bisnis),
+        nilaiD: Boolean(rd.syarat_nilai_d),
+      },
+      tanggal: formatDateId(rd.submitted_at ? new Date(rd.submitted_at) : new Date()),
+      signatureBase64: rd.student_signature,
+    },
+    disposisi: {
+      tanggal: formatDateId(new Date()),
+      keputusan: "Judul Diterima",
+      dosenPembimbingUtama: rd.pembimbing1_ditetapkan_nama ?? "",
+      dosenPembimbingKedua: rd.pembimbing2_ditetapkan_nama ?? "",
+      catatan: catatan || "-",
+      namaKetuaProgramStudi: rd.kaprodi_nama ?? "",
+      signatureBase64: kaprodiSignature,
+    },
+  });
+  return Buffer.from(outputBuffer).toString("base64");
 }
 
 async function generateFormulirDoc(data) {
@@ -94,20 +136,105 @@ async function upsertFileByType(
   );
 }
 
+// Generates the approved Formulir Pengajuan Disposisi Pembimbing (Keputusan: Diterima, with the
+// final pembimbing) and stores it; blocking on the student and Kaprodi signatures.
+async function generateAndStoreFormulir(conn, id, catatan) {
+  const [reviewDocRows] = await conn.query(
+    `SELECT
+       pj.npm, pj.no_hp, pj.perlu_surat_pengantar, pj.nama_perusahaan,
+       pj.alamat_perusahaan,
+       pj.submitted_at,
+       pj.syarat_transkrip, pj.syarat_ktm, pj.syarat_sks_min,
+       pj.syarat_simulasi_bisnis, pj.syarat_nilai_d,
+       m.nama AS nama_mahasiswa, m.sks AS mahasiswa_sks, m.tahap_tugas_akhir,
+       ps.nama AS program_studi_nama, ps.kaprodi_staff_usr_id,
+       o.judul AS judul_skripsi,
+       d1.nama AS pembimbing1_diajukan_nama,
+       d2.nama AS pembimbing2_diajukan_nama,
+       d3.nama AS pembimbing1_ditetapkan_nama,
+       d4.nama AS pembimbing2_ditetapkan_nama,
+       u_student.signature_image AS student_signature,
+       staf.nama AS kaprodi_nama
+     FROM pengajuan_disposisi_pembimbing pj
+     JOIN mahasiswa m ON m.npm = pj.npm
+     JOIN program_studi ps ON ps.id = pj.program_studi_id
+     JOIN outline o ON o.id = pj.outline_id
+     LEFT JOIN dosen d1 ON d1.nidn = pj.pembimbing1_diajukan_nidn
+     LEFT JOIN dosen d2 ON d2.nidn = pj.pembimbing2_diajukan_nidn
+     LEFT JOIN dosen d3 ON d3.nidn = pj.pembimbing1_ditetapkan_nidn
+     LEFT JOIN dosen d4 ON d4.nidn = pj.pembimbing2_ditetapkan_nidn
+     LEFT JOIN users u_student ON u_student.npm = pj.npm AND u_student.is_active = 1
+     LEFT JOIN staf ON staf.usr_id = ps.kaprodi_staff_usr_id
+     WHERE pj.id = ?
+     LIMIT 1`,
+    [id],
+  );
+  const rd = reviewDocRows[0] ?? {};
+  const kaprodiSignature = await getStaffSignature(conn, rd.kaprodi_staff_usr_id);
+
+  assertSignatures([
+    { role: "Mahasiswa", nama: rd.nama_mahasiswa, signatureImage: rd.student_signature },
+    { role: "Kaprodi", nama: rd.kaprodi_nama, signatureImage: kaprodiSignature },
+  ]);
+
+  if (isSeminarTahap(rd.tahap_tugas_akhir)) {
+    await upsertFileByType(
+      conn,
+      id,
+      "PENGAJUAN_DISPOSISI_PEMBIMBING",
+      await generateFormTopikSeminarDoc(rd, { catatan, kaprodiSignature }),
+      buildFormulirFileName(rd.npm, rd.nama_mahasiswa, "Form Pengajuan Topik Seminar"),
+    );
+    return;
+  }
+
+  const formulirBase64 = await generateFormulirDoc({
+    npm: rd.npm,
+    namaMahasiswa: rd.nama_mahasiswa,
+    programStudiNama: rd.program_studi_nama,
+    noHp: rd.no_hp,
+    sks: rd.mahasiswa_sks,
+    judulSkripsi: rd.judul_skripsi,
+    pembimbing1DiajukanNama: rd.pembimbing1_diajukan_nama ?? "",
+    pembimbing2DiajukanNama: rd.pembimbing2_diajukan_nama ?? "",
+    perluSuratPengantar: Boolean(rd.perlu_surat_pengantar),
+    namaPerusahaan: rd.nama_perusahaan ?? null,
+    alamatPerusahaan: rd.alamat_perusahaan ?? null,
+    studentSignature: rd.student_signature,
+    submittedAt: rd.submitted_at ? new Date(rd.submitted_at) : new Date(),
+    programStudiNamaUpper: rd.program_studi_nama
+      ? String(rd.program_studi_nama).toUpperCase()
+      : "",
+    disposisiDate: new Date(),
+    keputusan: "Diterima",
+    dosenPembimbing1: rd.pembimbing1_ditetapkan_nama ?? "",
+    dosenPembimbing2: rd.pembimbing2_ditetapkan_nama ?? "",
+    catatan,
+    syaratTranskrip: Boolean(rd.syarat_transkrip),
+    namaKaprodi: rd.kaprodi_nama ?? "",
+    kaprodiSignature,
+  });
+
+  await upsertFileByType(
+    conn,
+    id,
+    "PENGAJUAN_DISPOSISI_PEMBIMBING",
+    formulirBase64,
+    buildFormulirFileName(rd.npm, rd.nama_mahasiswa, "Formulir Pengajuan Disposisi Pembimbing"),
+  );
+}
+
+// Program studi the caller heads as Kaprodi (staff account); empty for anyone else.
+async function getCallerKaprodiProgramStudiIds(req) {
+  if (!req.user.hasRole("KAPRODI")) return [];
+  return getKaprodiProgramStudiIds(await getStaffUsrId(req.user.id));
+}
+
 exports.listForKaprodi = async (req, res, next) => {
   try {
-    if (!req.user.hasRole("LECTURER", "KAPRODI")) {
-      return res.status(403).json({ ok: false, message: "Only Kaprodi" });
-    }
-
-    // Ambil nidn dosen dari user
-    const [urows] = await db.query(
-      `SELECT COALESCE(nidn, staff_usr_id) AS nidn FROM users WHERE id = ? LIMIT 1`,
-      [req.user.id],
-    );
-    const nidn = urows[0]?.nidn;
-    if (!nidn) {
-      return res.status(400).json({ ok: false, message: "Dosen tidak valid" });
+    const programStudiIds = await getCallerKaprodiProgramStudiIds(req);
+    if (programStudiIds.length === 0) {
+      return res.status(403).json({ ok: false, message: "Hanya Kaprodi yang dapat mengakses fitur ini" });
     }
 
     const tahunAkademik = req.query.tahunAkademik
@@ -120,16 +247,16 @@ exports.listForKaprodi = async (req, res, next) => {
     const q = String(req.query.q ?? "").trim();
     const status = String(req.query.status ?? "").trim();
 
-    const where = ["COALESCE(ps.kaprodi_nidn, ps.kaprodi_staff_usr_id) = ?"];
-    const params = [nidn];
+    const where = ["ps.id IN (?)"];
+    const params = [programStudiIds];
 
     if (tahunAkademik) {
-      where.push("osp.tahun_akademik = ?");
+      where.push("o.cohort_tahun_akademik = ?");
       params.push(tahunAkademik);
     }
 
     if (periodeAkademik) {
-      where.push("osp.periode_akademik = ?");
+      where.push("o.cohort_periode_akademik = ?");
       params.push(periodeAkademik);
     }
     if (q) {
@@ -145,8 +272,7 @@ exports.listForKaprodi = async (req, res, next) => {
     const listFrom = `FROM pengajuan_disposisi_pembimbing pj
       INNER JOIN outline o ON o.id = pj.outline_id
       INNER JOIN mahasiswa m ON m.npm = pj.npm
-      INNER JOIN program_studi ps ON ps.id = m.program_studi_id
-      LEFT JOIN outline_submission_period osp ON osp.id = o.submission_period_id`;
+      INNER JOIN program_studi ps ON ps.id = m.program_studi_id`;
     const [[countRow]] = await db.query(
       `SELECT COUNT(*) AS total ${listFrom} WHERE ${where.join(" AND ")}`,
       params,
@@ -163,15 +289,15 @@ exports.listForKaprodi = async (req, res, next) => {
         m.npm,
         m.nama AS nama_mahasiswa,
         m.sks AS mahasiswa_sks,
+        m.tahap_tugas_akhir,
         ps.nama AS program_studi,
         o.submission_period_id,
-        osp.tahun_akademik AS period_tahun_akademik,
-        osp.periode_akademik AS period_periode_akademik
+        o.cohort_tahun_akademik AS period_tahun_akademik,
+        o.cohort_periode_akademik AS period_periode_akademik
       FROM pengajuan_disposisi_pembimbing pj
       INNER JOIN outline o ON o.id = pj.outline_id
       INNER JOIN mahasiswa m ON m.npm = pj.npm
       INNER JOIN program_studi ps ON ps.id = m.program_studi_id
-      LEFT JOIN outline_submission_period osp ON osp.id = o.submission_period_id
       WHERE ${where.join(" AND ")}
       ORDER BY pj.submitted_at DESC${pagination.enabled ? " LIMIT ? OFFSET ?" : ""}
       `,
@@ -196,6 +322,7 @@ exports.listForKaprodi = async (req, res, next) => {
         fileRows.map((fr) => [fr.pengajuan_disposisi_pembimbing_id, fr.file_name]),
       );
       for (const row of rows) {
+        row.is_seminar = isSeminarTahap(row.tahap_tugas_akhir);
         row.has_file_pengajuan_disposisi_pembimbing = fileNames.has(row.id);
         row.file_pengajuan_disposisi_pembimbing_name = fileNames.get(row.id) ?? null;
       }
@@ -213,22 +340,23 @@ exports.review = async (req, res, next) => {
   let txStarted = false;
   try {
 
-    if (!req.user.hasRole("LECTURER", "KAPRODI")) {
-      return res.status(403).json({ ok: false, message: "Only Kaprodi" });
+    const programStudiIds = await getCallerKaprodiProgramStudiIds(req);
+    if (programStudiIds.length === 0) {
+      return res.status(403).json({ ok: false, message: "Hanya Kaprodi yang dapat mengakses fitur ini" });
     }
 
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
-      return res.status(400).json({ ok: false, message: "Invalid id" });
+      return res.status(400).json({ ok: false, message: "ID pengajuan tidak valid" });
     }
 
+    const body = req.body || {};
     const {
       status,
       pembimbing1DitapkanNidn,
       pembimbing2DitapkanNidn,
       catatanKaprodi,
-      syaratTranskrip,
-    } = req.body || {};
+    } = body;
 
     const pembimbing1Val =
       pembimbing1DitapkanNidn != null
@@ -241,21 +369,20 @@ exports.review = async (req, res, next) => {
 
 
     if (!["APPROVED", "NEED_REVISION"].includes(status)) {
-      return res.status(400).json({ ok: false, message: "Invalid status" });
+      return res.status(400).json({ ok: false, message: "Keputusan review tidak valid" });
     }
 
     if (status === "APPROVED" && (!pembimbing1Val || !pembimbing2Val)) {
       return res.status(400).json({
         ok: false,
-        message:
-          "Pembimbing 1 dan Pembimbing 2 wajib diisi untuk status APPROVED",
+        message: "Pembimbing 1 dan Pembimbing 2 wajib dipilih untuk menyetujui pengajuan",
       });
     }
 
     if (status === "APPROVED" && pembimbing1Val === pembimbing2Val) {
       return res.status(400).json({
         ok: false,
-        message: "Pembimbing 1 and Pembimbing 2 cannot be the same",
+        message: "Pembimbing 1 dan Pembimbing 2 tidak boleh dosen yang sama",
       });
     }
 
@@ -265,39 +392,46 @@ exports.review = async (req, res, next) => {
     ) {
       return res.status(400).json({
         ok: false,
-        message: "catatanKaprodi is required for NEED_REVISION",
+        message: "Catatan Kaprodi wajib diisi untuk keputusan Perlu Revisi",
       });
-    }
-
-    // Ambil nidn Kaprodi
-    const [urows] = await db.query(
-      `SELECT COALESCE(nidn, staff_usr_id) AS nidn FROM users WHERE id = ? LIMIT 1`,
-      [req.user.id],
-    );
-    const kaprodiNidn = urows[0]?.nidn;
-    if (!kaprodiNidn) {
-      return res.status(400).json({ ok: false, message: "Dosen tidak valid" });
     }
 
     // Pastikan pengajuan ini memang milik prodinya Kaprodi
     const [check] = await db.query(
       `
-      SELECT pj.id, pj.program_studi_id, pj.syarat_transkrip
+      SELECT pj.id, pj.program_studi_id, pj.syarat_transkrip, pj.syarat_ktm, pj.syarat_sks_min,
+             pj.syarat_simulasi_bisnis, pj.syarat_nilai_d, m.tahap_tugas_akhir
       FROM pengajuan_disposisi_pembimbing pj
       INNER JOIN mahasiswa m ON m.npm = pj.npm
-      INNER JOIN program_studi ps ON ps.id = m.program_studi_id
       WHERE pj.id = ?
-        AND COALESCE(ps.kaprodi_nidn, ps.kaprodi_staff_usr_id) = ?
+        AND m.program_studi_id IN (?)
         AND pj.status = 'SUBMITTED'
       LIMIT 1
       `,
-      [id, kaprodiNidn],
+      [id, programStudiIds],
     );
 
     if (check.length === 0) {
       return res.status(404).json({
         ok: false,
         message: "Pengajuan tidak ditemukan / bukan wewenang Anda",
+      });
+    }
+
+    const seminar = isSeminarTahap(check[0].tahap_tugas_akhir);
+    // Kaprodi's ticks after this review: a field left out of the body keeps its stored value.
+    const syaratFields = seminar ? SEMINAR_SYARAT : { syaratTranskrip: "syarat_transkrip" };
+    const effectiveSyarat = Object.fromEntries(
+      Object.entries(syaratFields).map(([field, col]) => [col, toBit(body[field], check[0][col] ?? 0)]),
+    );
+
+    // Approving means every syarat was checked and needs no revision.
+    if (status === "APPROVED" && Object.values(effectiveSyarat).some((v) => !v)) {
+      return res.status(400).json({
+        ok: false,
+        message: seminar
+          ? "Kelima syarat administratif harus dicentang sebelum pengajuan disetujui"
+          : "Transkrip nilai harus dicentang (valid) sebelum pengajuan disetujui",
       });
     }
 
@@ -318,6 +452,21 @@ exports.review = async (req, res, next) => {
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
+
+    // The check above ran outside the transaction; re-check under a row lock so a double-clicked
+    // or concurrent review can't decide the same submission twice (duplicate PDF + notifications).
+    const [[locked]] = await conn.query(
+      `SELECT status FROM pengajuan_disposisi_pembimbing WHERE id = ? FOR UPDATE`,
+      [id],
+    );
+    if (locked?.status !== "SUBMITTED") {
+      await conn.rollback();
+      txStarted = false;
+      return res.status(409).json({
+        ok: false,
+        message: "Pengajuan ini sudah direview",
+      });
+    }
 
     let consultationInitialized = false;
 
@@ -374,8 +523,7 @@ exports.review = async (req, res, next) => {
         txStarted = false;
         return res.status(409).json({
           ok: false,
-          message:
-            "Failed to resolve snapshot data for consultation initialization",
+          message: "Data pengajuan tidak ditemukan untuk memulai konsultasi outline",
         });
       }
       if (!snap.program_studi_id) {
@@ -383,7 +531,7 @@ exports.review = async (req, res, next) => {
         txStarted = false;
         return res.status(409).json({
           ok: false,
-          message: "Missing required snapshot data: program_studi_id",
+          message: "Data pengajuan belum lengkap: program studi",
         });
       }
       if (
@@ -394,7 +542,7 @@ exports.review = async (req, res, next) => {
         txStarted = false;
         return res.status(409).json({
           ok: false,
-          message: "Missing required snapshot data: program_studi_nama",
+          message: "Data pengajuan belum lengkap: nama program studi",
         });
       }
       if (
@@ -405,7 +553,7 @@ exports.review = async (req, res, next) => {
         txStarted = false;
         return res.status(409).json({
           ok: false,
-          message: "Missing required snapshot data: judul_skripsi",
+          message: "Data pengajuan belum lengkap: judul skripsi",
         });
       }
       if (
@@ -416,7 +564,7 @@ exports.review = async (req, res, next) => {
         txStarted = false;
         return res.status(409).json({
           ok: false,
-          message: "Missing required snapshot data: nama_mahasiswa",
+          message: "Data pengajuan belum lengkap: nama mahasiswa",
         });
       }
       if (
@@ -427,8 +575,7 @@ exports.review = async (req, res, next) => {
         txStarted = false;
         return res.status(409).json({
           ok: false,
-          message:
-            "Missing required snapshot data: pembimbing2_ditetapkan_nidn",
+          message: "Data pengajuan belum lengkap: Pembimbing 2",
         });
       }
 
@@ -472,109 +619,19 @@ exports.review = async (req, res, next) => {
       }
     }
 
-    if (syaratTranskrip !== undefined) {
-      const currentRow = check[0];
-      await conn.query(
-        `UPDATE pengajuan_disposisi_pembimbing
-         SET syarat_transkrip = ?
-         WHERE id = ?`,
-        [toBit(syaratTranskrip, currentRow.syarat_transkrip ?? 0), id],
-      );
+    const syaratCols = Object.keys(effectiveSyarat);
+    await conn.query(
+      `UPDATE pengajuan_disposisi_pembimbing
+       SET ${syaratCols.map((col) => `${col} = ?`).join(", ")}
+       WHERE id = ?`,
+      [...syaratCols.map((col) => effectiveSyarat[col]), id],
+    );
+
+    // The formulir records a final decision (its Keputusan field is Diterima/Ditolak), so it's only
+    // made on approval; Perlu Revisi just returns the note to the student.
+    if (status === "APPROVED") {
+      await generateAndStoreFormulir(conn, id, catatanKaprodi ?? null);
     }
-
-    const [reviewDocRows] = await conn.query(
-      `SELECT
-         pj.npm, pj.no_hp, pj.perlu_surat_pengantar, pj.nama_perusahaan,
-         pj.alamat_perusahaan,
-         pj.submitted_at,
-         pj.syarat_transkrip,
-         m.nama AS nama_mahasiswa, m.sks AS mahasiswa_sks,
-         ps.nama AS program_studi_nama, ps.kaprodi_staff_usr_id AS kaprodi_nidn,
-         o.judul AS judul_skripsi,
-         d1.nama AS pembimbing1_diajukan_nama,
-         d2.nama AS pembimbing2_diajukan_nama,
-         d3.nama AS pembimbing1_ditetapkan_nama,
-         d4.nama AS pembimbing2_ditetapkan_nama,
-         u_student.signature_image AS student_signature,
-         staf.nama AS kaprodi_nama
-       FROM pengajuan_disposisi_pembimbing pj
-       JOIN mahasiswa m ON m.npm = pj.npm
-       JOIN program_studi ps ON ps.id = pj.program_studi_id
-       JOIN outline o ON o.id = pj.outline_id
-       LEFT JOIN dosen d1 ON d1.nidn = pj.pembimbing1_diajukan_nidn
-       LEFT JOIN dosen d2 ON d2.nidn = pj.pembimbing2_diajukan_nidn
-       LEFT JOIN dosen d3 ON d3.nidn = pj.pembimbing1_ditetapkan_nidn
-       LEFT JOIN dosen d4 ON d4.nidn = pj.pembimbing2_ditetapkan_nidn
-       LEFT JOIN users u_student ON u_student.npm = pj.npm AND u_student.is_active = 1
-       LEFT JOIN staf ON staf.usr_id = ps.kaprodi_staff_usr_id
-       WHERE pj.id = ?
-       LIMIT 1`,
-      [id],
-    );
-    const [[kaprodiUserRow]] = await conn.query(
-      `SELECT d.dsnTtd AS signature_image
-       FROM widya_miko.c_useradm u
-       JOIN widya_miko.m_dosen d ON d.dsnNama = u.usrNama
-       WHERE u.usrId = ?
-       LIMIT 1`,
-      [reviewDocRows[0]?.kaprodi_nidn],
-    );
-    const rd = reviewDocRows[0] ?? {};
-    rd.kaprodi_signature = kaprodiUserRow?.signature_image ?? null;
-
-    const keputusanMap = {
-      APPROVED: "Diterima",
-      NEED_REVISION: "Perlu Revisi",
-      REJECTED: "Ditolak",
-    };
-
-    assertSignatures([
-      {
-        role: "Mahasiswa",
-        nama: rd.nama_mahasiswa,
-        signatureImage: rd.student_signature,
-      },
-      {
-        role: "Kaprodi",
-        nama: rd.kaprodi_nama,
-        signatureImage: rd.kaprodi_signature,
-      },
-    ]);
-
-    const reviewFormulirBase64 = await generateFormulirDoc({
-      npm: rd.npm,
-      namaMahasiswa: rd.nama_mahasiswa,
-      programStudiNama: rd.program_studi_nama,
-      noHp: rd.no_hp,
-      sks: rd.mahasiswa_sks,
-      judulSkripsi: rd.judul_skripsi,
-      pembimbing1DiajukanNama: rd.pembimbing1_diajukan_nama ?? "",
-      pembimbing2DiajukanNama: rd.pembimbing2_diajukan_nama ?? "",
-      perluSuratPengantar: Boolean(rd.perlu_surat_pengantar),
-      namaPerusahaan: rd.nama_perusahaan ?? null,
-      alamatPerusahaan: rd.alamat_perusahaan ?? null,
-      studentSignature: rd.student_signature,
-      submittedAt: rd.submitted_at ? new Date(rd.submitted_at) : new Date(),
-      programStudiNamaUpper: rd.program_studi_nama
-        ? String(rd.program_studi_nama).toUpperCase()
-        : "",
-      disposisiDate: new Date(),
-      keputusan: keputusanMap[status] ?? status,
-      dosenPembimbing1: rd.pembimbing1_ditetapkan_nama ?? "",
-      dosenPembimbing2: rd.pembimbing2_ditetapkan_nama ?? "",
-      catatan: catatanKaprodi ?? null,
-      syaratTranskrip: Boolean(rd.syarat_transkrip),
-      namaKaprodi: rd.kaprodi_nama ?? "",
-      kaprodiSignature: rd.kaprodi_signature,
-    });
-
-    await upsertFileByType(
-      conn,
-      id,
-      "PENGAJUAN_DISPOSISI_PEMBIMBING",
-      reviewFormulirBase64,
-      buildFormulirFileName(rd.npm, rd.nama_mahasiswa),
-    );
 
     const [reviewedRows] = await conn.query(
       `SELECT pj.npm, m.nama AS nama_mahasiswa,
@@ -594,14 +651,12 @@ exports.review = async (req, res, next) => {
       if (studentUserId) {
         const typeMap = {
           NEED_REVISION: "TITLE_NEED_REVISION",
-          REJECTED: "TITLE_REJECTED",
           APPROVED: "TITLE_APPROVED",
         };
+        const subject = seminar ? "Pengajuan topik seminar" : "Pengajuan disposisi pembimbing";
         const msgMap = {
-          NEED_REVISION:
-            "Pengajuan disposisi pembimbing Anda memerlukan revisi",
-          REJECTED: "Pengajuan disposisi pembimbing Anda ditolak",
-          APPROVED: "Pengajuan disposisi pembimbing Anda disetujui",
+          NEED_REVISION: `${subject} Anda memerlukan revisi`,
+          APPROVED: `${subject} Anda disetujui`,
         };
         await insertNotification(
           conn,
@@ -646,8 +701,8 @@ exports.review = async (req, res, next) => {
     return res.json({
       ok: true,
       message: consultationInitialized
-        ? "Review saved and consultation initialized"
-        : "Review saved",
+        ? "Review tersimpan dan konsultasi outline dimulai"
+        : "Review tersimpan",
     });
   } catch (err) {
     console.error("[review] ERROR:", err.message, err.stack);

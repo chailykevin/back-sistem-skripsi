@@ -2,6 +2,18 @@ const MIME_DOCX =
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
 async function upsertSystemFile(conn, pengajuanSidangId, fileType, row) {
+  // Re-attaching must not wipe the Kaprodi/Sekretariat review of a file whose content is unchanged.
+  const [[current]] = await conn.query(
+    `SELECT file_content, file_name FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ? AND file_type = ? LIMIT 1`,
+    [pengajuanSidangId, fileType],
+  );
+  if (
+    current &&
+    current.file_content === row.file_content &&
+    current.file_name === row.file_name
+  ) {
+    return;
+  }
   await conn.query(
     `DELETE FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ? AND file_type = ?`,
     [pengajuanSidangId, fileType],
@@ -34,16 +46,33 @@ async function attachSidangSystemFiles(conn, pengajuanSidangId, skripsiId) {
        AND f.file_type = ?
      ORDER BY f.created_at DESC LIMIT 1`;
 
-  const [[skPembimbingRow]] = await conn.query(skFileQuery, [
-    skripsiId,
-    "SK_PENUNJUKAN_PEMBIMBING",
-  ]);
+  // A Sidang Skripsi of a student who went through the Seminar uses the SK Skripsi issued through
+  // the bridge; the SK on pengajuan_sk_penelitian is the Seminar SK. Until that SK is issued nothing
+  // is attached (Bab 5 can finish first); issuing it attaches it to the draft.
+  const [[lanjutanSkRow]] = await conn.query(
+    `SELECT l.status, l.file_content, l.file_name, l.mime_type
+     FROM pengajuan_sk_skripsi_lanjutan l
+     JOIN pengajuan_sidang ps ON ps.id = ? AND ps.jenis = 'SKRIPSI'
+     WHERE l.skripsi_id = ?
+     LIMIT 1`,
+    [pengajuanSidangId, skripsiId],
+  );
+  const [[skPembimbingRow]] = lanjutanSkRow
+    ? [[lanjutanSkRow.status === "COMPLETED" && lanjutanSkRow.file_content ? lanjutanSkRow : null]]
+    : await conn.query(skFileQuery, [skripsiId, "SK_PENUNJUKAN_PEMBIMBING"]);
   if (skPembimbingRow) {
     await upsertSystemFile(conn, pengajuanSidangId, "SK_PENUNJUKAN_PEMBIMBING", {
       ...skPembimbingRow,
       mime_type: skPembimbingRow.mime_type ?? null,
     });
   }
+
+  const [[pengajuan]] = await conn.query(
+    `SELECT jenis FROM pengajuan_sidang WHERE id = ? LIMIT 1`,
+    [pengajuanSidangId],
+  );
+  // Not on the Seminar's file list.
+  if (pengajuan?.jenis === "SEMINAR_BISNIS_DIGITAL") return;
 
   const [[suratPenyelesaianRow]] = await conn.query(skFileQuery, [
     skripsiId,

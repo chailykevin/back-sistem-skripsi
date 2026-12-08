@@ -1,4 +1,5 @@
 ﻿const db = require("../db");
+const { attachmentDisposition } = require("../utils/contentDisposition");
 const path = require("path");
 const { insertNotification } = require("../utils/notify");
 const { parsePagination, listResponse } = require("../utils/pagination");
@@ -14,9 +15,58 @@ const {
 const {
   generateBeritaAcaraHasilUjianSkripsiKomprehensifFTI,
 } = require("../services/generateBeritaAcaraHasilUjianSkripsiKomprehensifFTI");
-const { getStudentNpm, getLecturerNidn, getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity");
+const {
+  getStudentNpm,
+  getLecturerNidn,
+  getStaffUsrId,
+  getKaprodiProgramStudiIds,
+  isKaprodiOfProgramStudi,
+} = require("../utils/identity");
 const { assertSignatures } = require("../utils/signature");
 const { formatTanggal } = require("../utils/dates");
+const {
+  generateKomponenPenilaianSeminarProposalFTI,
+} = require("../services/generateKomponenPenilaianSeminarProposalFTI");
+const {
+  generateHasilPenilaianAkhirSeminarProposalFTI,
+} = require("../services/generateHasilPenilaianAkhirSeminarProposalFTI");
+const {
+  generateNotulenSeminarProposalFTI,
+} = require("../services/generateNotulenSeminarProposalFTI");
+const {
+  generateBeritaAcaraHasilSeminarProposalFTI,
+} = require("../services/generateBeritaAcaraHasilSeminarProposalFTI");
+const {
+  JENIS,
+  requireJenis,
+  resolveJenis,
+  resolveReadTarget,
+  getLatestSidang,
+} = require("../services/sidangScope.service");
+
+// A Seminar Bisnis Digital sidang ("Seminar Proposal") has one penguji, so 3 penilaian and 1
+// notulen, and its verdict is JUDUL_DITERIMA / JUDUL_DITOLAK instead of the Skripsi verdicts.
+function isSeminarSidang(sidang) {
+  return sidang.jenis === JENIS.SEMINAR_BISNIS_DIGITAL;
+}
+
+function sidangLabel(sidang) {
+  return isSeminarSidang(sidang) ? "seminar proposal" : "sidang skripsi";
+}
+
+function notulenRolesFor(sidang) {
+  return isSeminarSidang(sidang) ? ["PENGUJI_1"] : ["PENGUJI_1", "PENGUJI_2"];
+}
+
+const HASIL_SIDANG_BY_JENIS = {
+  [JENIS.SKRIPSI]: ["LULUS", "TIDAK_LULUS", "GAGAL"],
+  [JENIS.SEMINAR_BISNIS_DIGITAL]: ["JUDUL_DITERIMA", "JUDUL_DITOLAK"],
+};
+
+const HASIL_SEMINAR_LABEL = {
+  JUDUL_DITERIMA: "Diterima",
+  JUDUL_DITOLAK: "Tidak Diterima",
+};
 
 const MIME_PDF = "application/pdf";
 
@@ -90,18 +140,20 @@ const NOTULEN_ROLE_LABEL = {
   PENGUJI_2: "Anggota Penguji",
 };
 
-async function getSidangBySkripsiId(conn, skripsiId) {
+// skripsi.judul takes the Seminar's new title when the Seminar revisi completes; the bridge row
+// keeps the title that Seminar examined.
+async function getSidangBySkripsiId(conn, skripsiId, jenis, sidangId = null) {
   const [[sidang]] = await conn.query(
     `SELECT
-       s.id, s.skripsi_id, s.pengajuan_sidang_id, s.nomor_surat,
+       s.id, s.skripsi_id, s.jenis, s.pengajuan_sidang_id, s.nomor_surat,
        m.nama AS nama_mahasiswa, psk_k.tanggal_sidang, psk_k.waktu_sidang, psk_k.tempat_sidang,
-       psk_k.tanggal_disposisi, s.status, s.hasil_sidang, s.catatan_penguji,
+       psk_k.tanggal_disposisi, s.status, s.hasil_sidang, s.catatan_penguji, s.judul_baru,
        s.created_at, s.updated_at, s.completed_at,
        ps.ujian_ke,
        m.npm,
        prog.id   AS program_studi_id,
        prog.nama AS program_studi_nama,
-       sk.judul  AS judul_skripsi,
+       COALESCE(lanjutan.judul_seminar, sk.judul) AS judul_skripsi,
        sk.pembimbing1_nidn, d1.nama   AS pembimbing1_nama,
        sk.pembimbing2_nidn, d2.nama   AS pembimbing2_nama,
        psk_k.penguji1_nidn, d_pg1.nama AS penguji1_nama,
@@ -117,8 +169,43 @@ async function getSidangBySkripsiId(conn, skripsiId) {
             ON psk_k.pengajuan_sidang_id = s.pengajuan_sidang_id
      LEFT JOIN dosen d_pg1 ON d_pg1.nidn = psk_k.penguji1_nidn
      LEFT JOIN dosen d_pg2 ON d_pg2.nidn = psk_k.penguji2_nidn
-     WHERE s.skripsi_id = ? ORDER BY s.id DESC LIMIT 1`,
-    [skripsiId],
+     LEFT JOIN pengajuan_sk_skripsi_lanjutan lanjutan ON lanjutan.seminar_sidang_id = s.id
+     WHERE s.skripsi_id = ? AND s.jenis = ?${sidangId ? " AND s.id = ?" : ""}
+     ORDER BY s.id DESC LIMIT 1`,
+    sidangId
+      ? [skripsiId, requireJenis(jenis), sidangId]
+      : [skripsiId, requireJenis(jenis)],
+  );
+  return sidang ?? null;
+}
+
+// Serializes notulen, penilaian and hasil-penilaian writes on one sidang, so two pembimbing
+// submitting hasil at once, or a penilaian edited while hasil is computing, can't interleave.
+// Must run before the transaction's first plain read: the snapshot is taken at that read, so a
+// waiter then sees the status the lock holder committed (e.g. COMPLETED → clean 409). That is
+// also why callers resolve jenis before beginTransaction().
+async function lockLatestSidang(conn, skripsiId, jenis) {
+  await getLatestSidang(conn, skripsiId, jenis, { forUpdate: true });
+}
+
+// The four file downloads share this lookup: identity and participant NIDNs for the access check.
+// ?jenis= reads a finished phase (the Seminar documents after the record moved on to Skripsi).
+// ?sidangId= opens one specific attempt (e.g. an older ujian ulang opened from the revisi page).
+async function getSidangForFileAccess(skripsiId, query) {
+  const { jenis, sidangId } = await resolveReadTarget(db, skripsiId, query ?? {});
+  const [[sidang]] = await db.query(
+    `SELECT s.id, s.skripsi_id, s.pengajuan_sidang_id, s.status,
+            m.npm, m.nama AS nama_mahasiswa, sk.program_studi_id,
+            sk.pembimbing1_nidn, sk.pembimbing2_nidn,
+            psk_k.penguji1_nidn, psk_k.penguji2_nidn
+     FROM sidang s
+     JOIN skripsi sk ON sk.id = s.skripsi_id
+     JOIN mahasiswa m ON m.npm = sk.npm
+     LEFT JOIN pengajuan_sidang_kaprodi psk_k
+            ON psk_k.pengajuan_sidang_id = s.pengajuan_sidang_id
+     WHERE s.skripsi_id = ? AND s.jenis = ?${sidangId ? " AND s.id = ?" : ""}
+     ORDER BY s.id DESC LIMIT 1`,
+    sidangId ? [skripsiId, jenis, sidangId] : [skripsiId, jenis],
   );
   return sidang ?? null;
 }
@@ -131,7 +218,13 @@ exports.getSidang = async (req, res, next) => {
       return res.status(400).json({ ok: false, message: "Invalid skripsiId" });
     }
 
-    const sidang = await getSidangBySkripsiId(db, skripsiId);
+    const target = await resolveReadTarget(db, skripsiId, req.query ?? {});
+    const sidang = await getSidangBySkripsiId(
+      db,
+      skripsiId,
+      target.jenis,
+      target.sidangId,
+    );
     if (!sidang) {
       return res
         .status(404)
@@ -147,7 +240,11 @@ exports.getSidang = async (req, res, next) => {
       if (npm !== sidang.npm) {
         return res.status(403).json({ ok: false, message: "Forbidden" });
       }
-    } else if (!isSekretatariat && !isKaprodi) {
+    } else if (isKaprodi && !isSekretatariat) {
+      if (!(await isKaprodiOfProgramStudi(req.user.id, sidang.program_studi_id))) {
+        return res.status(403).json({ ok: false, message: "Forbidden" });
+      }
+    } else if (!isSekretatariat) {
       const nidn = await getLecturerNidn(req.user.id);
       const role = resolveSidangRole(sidang, nidn);
       if (!role) {
@@ -198,9 +295,9 @@ exports.getSidang = async (req, res, next) => {
 
     const isOngoing = sidang.status !== "COMPLETED";
 
-    // For mahasiswa during ONGOING: hide score details
+    // Mahasiswa never see scores, only the outcome via sidang.hasil_sidang
     const sanitizePenilaian = (row) => {
-      if (!isStudent || !isOngoing) return row;
+      if (!isStudent) return row;
       const {
         nilai_isi,
         keterangan_isi,
@@ -318,7 +415,11 @@ exports.startSidang = async (req, res, next) => {
         .json({ ok: false, message: "Hanya dosen yang dapat memulai sidang" });
     }
 
-    const sidang = await getSidangBySkripsiId(db, skripsiId);
+    const sidang = await getSidangBySkripsiId(
+      db,
+      skripsiId,
+      await resolveJenis(db, skripsiId),
+    );
     if (!sidang) {
       return res
         .status(404)
@@ -345,10 +446,15 @@ exports.startSidang = async (req, res, next) => {
         .json({ ok: false, message: "Sidang sudah selesai" });
     }
 
-    await db.query(
-      `UPDATE sidang SET status = 'ONGOING', updated_at = NOW() WHERE id = ?`,
+    const [startResult] = await db.query(
+      `UPDATE sidang SET status = 'ONGOING', updated_at = NOW() WHERE id = ? AND status = 'SCHEDULED'`,
       [sidang.id],
     );
+    if (startResult.affectedRows === 0) {
+      return res
+        .status(409)
+        .json({ ok: false, message: "Sidang sudah dimulai atau sudah selesai" });
+    }
 
     const studentSidangLink = `/student/sidang`;
     const lecturerSidangLink = `/pembimbing/sidang/${skripsiId}`;
@@ -361,11 +467,13 @@ exports.startSidang = async (req, res, next) => {
         db,
         studentUserRow.id,
         "SIDANG_STARTED",
-        "Sidang skripsi Anda telah dimulai.",
+        isSeminarSidang(sidang)
+          ? "Seminar proposal Anda telah dimulai."
+          : "Sidang skripsi Anda telah dimulai.",
         studentSidangLink,
       );
     }
-    const lecturerMsg = `Sidang skripsi ${sidang.nama_mahasiswa} telah dimulai.`;
+    const lecturerMsg = `${isSeminarSidang(sidang) ? "Seminar proposal" : "Sidang skripsi"} ${sidang.nama_mahasiswa} telah dimulai.`;
     for (const lecNidn of [
       sidang.pembimbing1_nidn,
       sidang.pembimbing2_nidn,
@@ -411,11 +519,13 @@ exports.submitNotulen = async (req, res, next) => {
     if (!note) {
       return res.status(400).json({ ok: false, message: "note wajib diisi" });
     }
+    const jenis = await resolveJenis(conn, skripsiId);
 
     await conn.beginTransaction();
     txStarted = true;
 
-    const sidang = await getSidangBySkripsiId(conn, skripsiId);
+    await lockLatestSidang(conn, skripsiId, jenis);
+    const sidang = await getSidangBySkripsiId(conn, skripsiId, jenis);
     if (!sidang) {
       await conn.rollback();
       txStarted = false;
@@ -466,7 +576,7 @@ exports.submitNotulen = async (req, res, next) => {
         conn,
         pembimbing1UserId,
         "SIDANG_NOTULEN_SUBMITTED",
-        `${callerNama} telah mengumpulkan notulen sidang ${sidang.nama_mahasiswa}.`,
+        `${callerNama} telah mengumpulkan notulen ${sidangLabel(sidang)} ${sidang.nama_mahasiswa}.`,
         `/pembimbing/sidang/${skripsiId}`,
       );
     }
@@ -485,9 +595,45 @@ exports.submitNotulen = async (req, res, next) => {
   }
 };
 
+const CHANGED_WHILE_PROCESSING_MESSAGE =
+  "Data penilaian berubah saat sedang diproses. Silakan muat ulang halaman dan kirim kembali.";
+
+// Scores are compared in hundredths so DECIMAL strings, numbers and float noise all agree.
+function toCents(value) {
+  return Math.round(Number(value ?? 0) * 100);
+}
+
+function timeKey(value) {
+  if (value === null || value === undefined) return null;
+  return value instanceof Date ? value.getTime() : String(value);
+}
+
+// What the rendered documents were built from: every penilaian's role/total/submit time and every
+// submitted notulen's role/note/submit time. The transaction re-reads them under the lock and
+// refuses (409) if any differ.
+function hasilInputFingerprint(penilaianRows, notulenRows) {
+  const byRole = (a, b) => String(a.role).localeCompare(String(b.role));
+  return JSON.stringify([
+    [...penilaianRows]
+      .sort(byRole)
+      .map((r) => [r.role, toCents(r.total_nilai), timeKey(r.submitted_at)]),
+    [...notulenRows]
+      .sort(byRole)
+      .map((r) => [r.role, r.note ?? null, timeKey(r.submitted_at)]),
+  ]);
+}
+
+function sidangNotOngoingError(sidang) {
+  if (sidang.status === "SCHEDULED") return "Sidang belum dimulai";
+  if (sidang.status === "COMPLETED") return "Sidang sudah selesai";
+  return null;
+}
+
 // POST /sidang/:skripsiId/penilaian
+// The komponen PDF renders before the transaction (each render launches its own Chromium), so no
+// pool connection or row lock is held meanwhile; the transaction re-checks the sidang under the lock.
 exports.submitPenilaian = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     const skripsiId = Number(req.params.skripsiId);
@@ -544,43 +690,49 @@ exports.submitPenilaian = async (req, res, next) => {
         message: `Nilai ${key} harus antara 0 dan ${NILAI_MAX[key]} (bobot ${BOBOT[key] * 100}%)`,
       });
     }
+    const tooPreciseIdx = parsedNilai.findIndex(
+      (v) => Math.abs(v * 100 - Math.round(v * 100)) > 1e-6,
+    );
+    if (tooPreciseIdx !== -1) {
+      return res.status(400).json({
+        ok: false,
+        message: `Nilai ${NILAI_KEYS[tooPreciseIdx]} maksimal 2 angka di belakang koma`,
+      });
+    }
+    const tooLongKeterangan = [
+      ["Isi", keteranganIsi],
+      ["Bahasa", keteranganBahasa],
+      ["Teknik & Sistematika Penulisan", keteranganTsp],
+      ["Penguasaan Materi", keteranganPenguasaan],
+      ["Komponen Penunjang", keteranganPenunjang],
+    ].find(([, v]) => v !== undefined && v !== null && String(v).length > 255);
+    if (tooLongKeterangan) {
+      return res.status(400).json({
+        ok: false,
+        message: `Keterangan ${tooLongKeterangan[0]} maksimal 255 karakter`,
+      });
+    }
 
-    await conn.beginTransaction();
-    txStarted = true;
-
-    const sidang = await getSidangBySkripsiId(conn, skripsiId);
+    const jenis = await resolveJenis(db, skripsiId);
+    const sidang = await getSidangBySkripsiId(db, skripsiId, jenis);
     if (!sidang) {
-      await conn.rollback();
-      txStarted = false;
       return res
         .status(404)
         .json({ ok: false, message: "Sidang tidak ditemukan" });
     }
-    if (sidang.status === "SCHEDULED") {
-      await conn.rollback();
-      txStarted = false;
-      return res
-        .status(409)
-        .json({ ok: false, message: "Sidang belum dimulai" });
-    }
-    if (sidang.status === "COMPLETED") {
-      await conn.rollback();
-      txStarted = false;
-      return res
-        .status(409)
-        .json({ ok: false, message: "Sidang sudah selesai" });
+    const statusError = sidangNotOngoingError(sidang);
+    if (statusError) {
+      return res.status(409).json({ ok: false, message: statusError });
     }
 
     const role = resolveSidangRole(sidang, nidn);
     if (!role) {
-      await conn.rollback();
-      txStarted = false;
       return res
         .status(403)
         .json({ ok: false, message: "Anda bukan peserta sidang ini" });
     }
 
-    const [[sigRow]] = await conn.query(
+    const [[sigRow]] = await db.query(
       `SELECT dsnTtd AS signature_image
        FROM widya_miko.m_dosen
        WHERE dsnId = ?
@@ -604,8 +756,9 @@ exports.submitPenilaian = async (req, res, next) => {
     ]);
 
     const [nIsi, nBahasa, nTsp, nPenguasaan, nPenunjang] = parsedNilai;
-    // Each komponen is already entered in weighted points, so total is a plain sum.
-    const totalNilai = nIsi + nBahasa + nTsp + nPenguasaan + nPenunjang;
+    // Each komponen is already entered in weighted points, so total is a plain sum (in hundredths).
+    const totalNilai =
+      parsedNilai.reduce((sum, v) => sum + Math.round(v * 100), 0) / 100;
 
     const tanggalFormatted = sidang.tanggal_sidang
       ? formatTanggal(new Date(sidang.tanggal_sidang))
@@ -631,8 +784,11 @@ exports.submitPenilaian = async (req, res, next) => {
             ? sidang.penguji1_nama
             : sidang.penguji2_nama;
 
+    const generateKomponenPenilaian = isSeminarSidang(sidang)
+      ? generateKomponenPenilaianSeminarProposalFTI
+      : generateKomponenPenilaianUjianSkripsiKomprehensifFTI;
     const outputBuffer =
-      await generateKomponenPenilaianUjianSkripsiKomprehensifFTI({
+      await generateKomponenPenilaian({
         mahasiswa: {
           nama: sidang.nama_mahasiswa,
           npm: sidang.npm,
@@ -643,7 +799,10 @@ exports.submitPenilaian = async (req, res, next) => {
         tanggalUjian: tanggalFormatted,
         tanggalDokumen: tanggalFormatted,
         penilai: {
-          role: ROLE_LABEL[role],
+          role:
+            isSeminarSidang(sidang) && role === "PENGUJI_1"
+              ? "Penguji"
+              : ROLE_LABEL[role],
           nama: participantNama,
           signatureBase64: sigRow?.signature_image ?? null,
         },
@@ -682,6 +841,33 @@ exports.submitPenilaian = async (req, res, next) => {
       });
     const fileBase64 = Buffer.from(outputBuffer).toString("base64");
     const fileName = `Penilaian_${role}_${sidang.npm}.pdf`;
+
+    conn = await db.getConnection();
+    await conn.beginTransaction();
+    txStarted = true;
+
+    await lockLatestSidang(conn, skripsiId, jenis);
+    const lockedSidang = await getSidangBySkripsiId(conn, skripsiId, jenis);
+    if (!lockedSidang) {
+      await conn.rollback();
+      txStarted = false;
+      return res
+        .status(404)
+        .json({ ok: false, message: "Sidang tidak ditemukan" });
+    }
+    const lockedStatusError = sidangNotOngoingError(lockedSidang);
+    if (lockedStatusError) {
+      await conn.rollback();
+      txStarted = false;
+      return res.status(409).json({ ok: false, message: lockedStatusError });
+    }
+    if (lockedSidang.id !== sidang.id) {
+      await conn.rollback();
+      txStarted = false;
+      return res
+        .status(409)
+        .json({ ok: false, message: CHANGED_WHILE_PROCESSING_MESSAGE });
+    }
 
     await conn.query(
       `UPDATE sidang_penilaian
@@ -728,7 +914,7 @@ exports.submitPenilaian = async (req, res, next) => {
           conn,
           pembimbing1UserId,
           "SIDANG_PENILAIAN_SUBMITTED",
-          `${callerNama} telah mengumpulkan penilaian sidang ${sidang.nama_mahasiswa}.`,
+          `${callerNama} telah mengumpulkan penilaian ${sidangLabel(sidang)} ${sidang.nama_mahasiswa}.`,
           `/pembimbing/sidang/${skripsiId}`,
         );
       }
@@ -744,13 +930,15 @@ exports.submitPenilaian = async (req, res, next) => {
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    conn?.release();
   }
 };
 
 // POST /sidang/:skripsiId/hasil-penilaian
+// Every document (hasil, notulen, berita acara) renders before the transaction; the transaction
+// re-reads the sidang, penilaian and notulen under the lock and refuses (409) if they changed.
 exports.submitHasilPenilaian = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     const skripsiId = Number(req.params.skripsiId);
@@ -766,49 +954,63 @@ exports.submitHasilPenilaian = async (req, res, next) => {
       });
     }
 
-    const { hasilSidang, catatanPenguji } = req.body;
+    const { hasilSidang, catatanPenguji, judulBaru } = req.body;
     if (!hasilSidang) {
       return res
         .status(400)
         .json({ ok: false, message: "hasilSidang wajib diisi" });
     }
-    if (!["LULUS", "TIDAK_LULUS", "GAGAL"].includes(hasilSidang)) {
+    const jenis = await resolveJenis(db, skripsiId);
+    const allowedHasil = HASIL_SIDANG_BY_JENIS[jenis];
+    if (!allowedHasil.includes(hasilSidang)) {
       return res.status(400).json({
         ok: false,
-        message: "hasilSidang harus LULUS, TIDAK_LULUS, atau GAGAL",
+        message: `hasilSidang harus ${allowedHasil.join(", ")}`,
       });
     }
 
-    await conn.beginTransaction();
-    txStarted = true;
+    // "Judul perlu diubah": an optional new title, only for a Seminar whose title is accepted.
+    // Stored on the sidang and applied to skripsi.judul when the Seminar revisi completes.
+    let judulBaruValue = null;
+    if (judulBaru !== undefined && judulBaru !== null && judulBaru !== "") {
+      if (jenis !== JENIS.SEMINAR_BISNIS_DIGITAL) {
+        return res.status(400).json({
+          ok: false,
+          message: "Perubahan judul hanya untuk Seminar Bisnis Digital",
+        });
+      }
+      if (hasilSidang !== "JUDUL_DITERIMA") {
+        return res.status(400).json({
+          ok: false,
+          message: "Judul baru hanya dapat diisi jika judul diterima",
+        });
+      }
+      judulBaruValue = String(judulBaru).trim();
+      if (!judulBaruValue) {
+        return res
+          .status(400)
+          .json({ ok: false, message: "Judul baru tidak boleh kosong" });
+      }
+      if (judulBaruValue.length > 255) {
+        return res
+          .status(400)
+          .json({ ok: false, message: "Judul baru maksimal 255 karakter" });
+      }
+    }
 
-    const sidang = await getSidangBySkripsiId(conn, skripsiId);
+    const sidang = await getSidangBySkripsiId(db, skripsiId, jenis);
     if (!sidang) {
-      await conn.rollback();
-      txStarted = false;
       return res
         .status(404)
         .json({ ok: false, message: "Sidang tidak ditemukan" });
     }
-    if (sidang.status === "SCHEDULED") {
-      await conn.rollback();
-      txStarted = false;
-      return res
-        .status(409)
-        .json({ ok: false, message: "Sidang belum dimulai" });
-    }
-    if (sidang.status === "COMPLETED") {
-      await conn.rollback();
-      txStarted = false;
-      return res
-        .status(409)
-        .json({ ok: false, message: "Sidang sudah selesai" });
+    const statusError = sidangNotOngoingError(sidang);
+    if (statusError) {
+      return res.status(409).json({ ok: false, message: statusError });
     }
 
     const role = resolveSidangRole(sidang, nidn);
     if (role !== "PEMBIMBING_1" && role !== "PEMBIMBING_2") {
-      await conn.rollback();
-      txStarted = false;
       return res.status(403).json({
         ok: false,
         message:
@@ -816,54 +1018,81 @@ exports.submitHasilPenilaian = async (req, res, next) => {
       });
     }
 
-    // Gate: all 4 penilaian must be submitted
-    const [penilaianRows] = await conn.query(
+    // Gate: all penilaian must be submitted
+    const [penilaianRows] = await db.query(
       `SELECT role, total_nilai, submitted_at FROM sidang_penilaian WHERE sidang_id = ?`,
       [sidang.id],
     );
     const unsubmitted = penilaianRows.filter((r) => !r.submitted_at);
     if (unsubmitted.length > 0) {
-      await conn.rollback();
-      txStarted = false;
       return res.status(400).json({
         ok: false,
         message: `Penilaian belum lengkap. Belum disubmit: ${unsubmitted.map((r) => r.role).join(", ")}`,
       });
     }
 
-    const byRole = {};
-    for (const row of penilaianRows)
-      byRole[row.role] = Number(row.total_nilai ?? 0);
+    // Gate: every penguji must have submitted their notulen
+    const [notulenRows] = await db.query(
+      `SELECT role, note, submitted_at FROM sidang_notulen WHERE sidang_id = ? AND submitted_at IS NOT NULL`,
+      [sidang.id],
+    );
+    const submittedNotulenRoles = new Set(notulenRows.map((r) => r.role));
+    const missingNotulen = notulenRolesFor(sidang).filter(
+      (r) => !submittedNotulenRoles.has(r),
+    );
+    if (missingNotulen.length > 0) {
+      return res.status(400).json({
+        ok: false,
+        message: `Notulen belum lengkap. Belum disubmit: ${missingNotulen.join(", ")}`,
+      });
+    }
 
-    const nilaiP1 = byRole["PEMBIMBING_1"] ?? 0;
-    const nilaiP2 = byRole["PEMBIMBING_2"] ?? 0;
-    const nilaiPg1 = byRole["PENGUJI_1"] ?? 0;
-    const nilaiPg2 = byRole["PENGUJI_2"] ?? 0;
-    const totalNilai = nilaiP1 + nilaiP2 + nilaiPg1 + nilaiPg2;
-    const rata = totalNilai / 4;
+    // Hundredths throughout, so the rata that is graded is the rata that is stored and shown.
+    const centsByRole = {};
+    for (const row of penilaianRows)
+      centsByRole[row.role] = toCents(row.total_nilai);
+    const totalCents = penilaianRows.reduce(
+      (sum, row) => sum + toCents(row.total_nilai),
+      0,
+    );
+    // One penilaian row per participant: 4 for Skripsi, 3 for a Seminar (no Penguji 2).
+    const rataCents = Math.round(totalCents / penilaianRows.length);
+    const rata = rataCents / 100;
+    const totalNilai = totalCents / 100;
+    const nilaiP1 = (centsByRole["PEMBIMBING_1"] ?? 0) / 100;
+    const nilaiP2 = (centsByRole["PEMBIMBING_2"] ?? 0) / 100;
+    const nilaiPg1 = (centsByRole["PENGUJI_1"] ?? 0) / 100;
+    const nilaiPg2 = (centsByRole["PENGUJI_2"] ?? 0) / 100;
     const grade = computeGrade(rata);
 
-    // Verdict must match the computed rata — mirrors the frontend's disabled radios.
-    if (rata >= 60 && hasilSidang !== "LULUS") {
-      await conn.rollback();
-      txStarted = false;
+    // Verdict must match the computed rata. Skripsi: GAGAL (plagiarism) is allowed at any rata.
+    if (isSeminarSidang(sidang)) {
+      const expected = rata >= 60 ? "JUDUL_DITERIMA" : "JUDUL_DITOLAK";
+      if (hasilSidang !== expected) {
+        return res.status(400).json({
+          ok: false,
+          message:
+            rata >= 60
+              ? "Rata-rata >= 60 (grade A–C), judul harus diterima."
+              : "Rata-rata < 60 (grade D), judul harus ditolak.",
+        });
+      }
+    } else if (rata >= 60 && hasilSidang === "TIDAK_LULUS") {
       return res.status(400).json({
         ok: false,
-        message: "Rata-rata >= 60, hasil sidang harus LULUS.",
+        message:
+          "Rata-rata >= 60, hasil sidang harus LULUS atau GAGAL (plagiat).",
       });
-    }
-    if (rata < 60 && hasilSidang === "LULUS") {
-      await conn.rollback();
-      txStarted = false;
+    } else if (rata < 60 && hasilSidang === "LULUS") {
       return res.status(400).json({
         ok: false,
-        message: "Rata-rata < 60, hasil sidang tidak boleh LULUS.",
+        message: "Rata-rata < 60, hasil sidang harus TIDAK_LULUS atau GAGAL.",
       });
     }
 
-    // Hasil Penilaian Akhir DOCX is always signed by Pembimbing 1, regardless of
+    // Hasil Penilaian Akhir is always signed by Pembimbing 1, regardless of
     // which pembimbing (P1 or P2) actually submits this form.
-    const [[sigRow]] = await conn.query(
+    const [[sigRow]] = await db.query(
       `SELECT dsnTtd AS signature_image
        FROM widya_miko.m_dosen
        WHERE dsnId = ?
@@ -894,7 +1123,7 @@ exports.submitHasilPenilaian = async (req, res, next) => {
     ];
     const ujianKeStr = `${ujianKeNum} (${UJIAN_KE_LABEL[ujianKeNum] ?? ujianKeNum})`;
 
-    const hasilBuffer = await generateHasilPenilaianAkhirUjianSkripsiFTI({
+    const hasilData = {
       mahasiswa: {
         nama: sidang.nama_mahasiswa,
         npm: sidang.npm,
@@ -903,18 +1132,89 @@ exports.submitHasilPenilaian = async (req, res, next) => {
       },
       ujianKe: ujianKeStr,
       tanggal: tanggalFormatted,
-      timPenguji: {
-        pembimbingPertama: {
-          nama: sidang.pembimbing1_nama,
-          nilai: nilaiP1,
-          signatureBase64: sigRow?.signature_image ?? null,
-        },
-        pembimbingKedua: { nama: sidang.pembimbing2_nama, nilai: nilaiP2 },
-        pengujiUtama: { nama: sidang.penguji1_nama, nilai: nilaiPg1 },
-        anggotaPenguji: { nama: sidang.penguji2_nama, nilai: nilaiPg2 },
-      },
-    });
+    };
+    const pembimbingPertama = {
+      nama: sidang.pembimbing1_nama,
+      nilai: nilaiP1,
+      signatureBase64: sigRow?.signature_image ?? null,
+    };
+    const pembimbingKedua = { nama: sidang.pembimbing2_nama, nilai: nilaiP2 };
+    const hasilBuffer = isSeminarSidang(sidang)
+      ? await generateHasilPenilaianAkhirSeminarProposalFTI({
+          ...hasilData,
+          timPenguji: {
+            pembimbingPertama,
+            pembimbingKedua,
+            penguji: { nama: sidang.penguji1_nama, nilai: nilaiPg1 },
+          },
+        })
+      : await generateHasilPenilaianAkhirUjianSkripsiFTI({
+          ...hasilData,
+          timPenguji: {
+            pembimbingPertama,
+            pembimbingKedua,
+            pengujiUtama: { nama: sidang.penguji1_nama, nilai: nilaiPg1 },
+            anggotaPenguji: { nama: sidang.penguji2_nama, nilai: nilaiPg2 },
+          },
+        });
     const hasilBase64 = Buffer.from(hasilBuffer).toString("base64");
+
+    // Both are fatal like the hasil document: a failure aborts before anything is written.
+    const notulenFiles = await buildNotulenFiles(
+      sidang,
+      hasilSidang,
+      notulenRows,
+    );
+    const beritaAcaraFile = await buildBeritaAcaraFile(db, sidang, {
+      hasilSidang,
+      catatanPenguji: catatanPenguji ?? "",
+      nilaiUjian: rata,
+    });
+
+    const renderedFingerprint = hasilInputFingerprint(
+      penilaianRows,
+      notulenRows,
+    );
+
+    conn = await db.getConnection();
+    await conn.beginTransaction();
+    txStarted = true;
+
+    await lockLatestSidang(conn, skripsiId, jenis);
+    const lockedSidang = await getSidangBySkripsiId(conn, skripsiId, jenis);
+    if (!lockedSidang) {
+      await conn.rollback();
+      txStarted = false;
+      return res
+        .status(404)
+        .json({ ok: false, message: "Sidang tidak ditemukan" });
+    }
+    const lockedStatusError = sidangNotOngoingError(lockedSidang);
+    if (lockedStatusError) {
+      await conn.rollback();
+      txStarted = false;
+      return res.status(409).json({ ok: false, message: lockedStatusError });
+    }
+
+    const [lockedPenilaianRows] = await conn.query(
+      `SELECT role, total_nilai, submitted_at FROM sidang_penilaian WHERE sidang_id = ?`,
+      [sidang.id],
+    );
+    const [lockedNotulenRows] = await conn.query(
+      `SELECT role, note, submitted_at FROM sidang_notulen WHERE sidang_id = ? AND submitted_at IS NOT NULL`,
+      [sidang.id],
+    );
+    if (
+      lockedSidang.id !== sidang.id ||
+      hasilInputFingerprint(lockedPenilaianRows, lockedNotulenRows) !==
+        renderedFingerprint
+    ) {
+      await conn.rollback();
+      txStarted = false;
+      return res
+        .status(409)
+        .json({ ok: false, message: CHANGED_WHILE_PROCESSING_MESSAGE });
+    }
 
     // Upsert sidang_hasil_penilaian
     await conn.query(
@@ -941,20 +1241,12 @@ exports.submitHasilPenilaian = async (req, res, next) => {
 
     // sync'd copy of sidang_hasil_penilaian.hasil_sidang — written together in one transaction
     await conn.query(
-      `UPDATE sidang SET hasil_sidang = ?, catatan_penguji = ?, updated_at = NOW() WHERE id = ?`,
-      [hasilSidang, catatanPenguji ?? null, sidang.id],
+      `UPDATE sidang SET hasil_sidang = ?, catatan_penguji = ?, judul_baru = ?, updated_at = NOW() WHERE id = ?`,
+      [hasilSidang, catatanPenguji ?? null, judulBaruValue, sidang.id],
     );
 
-    // Generate notulen DOCXs now that hasil_sidang is authoritative
-    await generateAndStoreNotulen(conn, sidang, hasilSidang);
-
-    // Generate Berita Acara
-    await generateAndStoreBeritaAcara(conn, sidang, {
-      hasilSidang,
-      catatanPenguji: catatanPenguji ?? "",
-      nilaiUjian: rata,
-      penilaianRows,
-    });
+    await storeNotulenFiles(conn, sidang, hasilSidang, notulenFiles);
+    await storeBeritaAcaraFile(conn, sidang, beritaAcaraFile);
 
     // Mark sidang as COMPLETED
     await conn.query(
@@ -962,8 +1254,9 @@ exports.submitHasilPenilaian = async (req, res, next) => {
       [sidang.id],
     );
 
-    // GAGAL: plagiarism detected — invalidate skripsi, no revision phase
-    if (hasilSidang === "GAGAL") {
+    // GAGAL (plagiarism) or a rejected Seminar title: invalidate the skripsi, no revision phase —
+    // the student restarts from Pengajuan Outline.
+    if (hasilSidang === "GAGAL" || hasilSidang === "JUDUL_DITOLAK") {
       await conn.query(
         `UPDATE skripsi SET status = 'GAGAL', updated_at = NOW() WHERE id = (SELECT skripsi_id FROM sidang WHERE id = ?)`,
         [sidang.id],
@@ -976,10 +1269,31 @@ exports.submitHasilPenilaian = async (req, res, next) => {
         await insertNotification(
           conn,
           studentUserRow.id,
-          "SIDANG_GAGAL",
-          "Skripsi Anda dinyatakan GAGAL karena terindikasi plagiat. Anda dapat mengulang dari awal pada semester berikutnya.",
+          hasilSidang === "GAGAL" ? "SIDANG_GAGAL" : "SIDANG_JUDUL_DITOLAK",
+          hasilSidang === "GAGAL"
+            ? "Skripsi Anda dinyatakan gagal karena terindikasi plagiat. Silakan mengulang dari pengajuan outline."
+            : `Judul Anda tidak diterima dalam seminar proposal. Silakan mengulang dari pengajuan outline.`,
           `/student/sidang`,
         );
+      }
+      if (hasilSidang === "JUDUL_DITOLAK") {
+        const lecturerMsg = `Seminar proposal ${sidang.nama_mahasiswa} telah selesai: judul tidak diterima (nilai: ${rata.toFixed(2)}, grade: ${grade}).`;
+        for (const lecNidn of [
+          sidang.pembimbing1_nidn,
+          sidang.pembimbing2_nidn,
+          sidang.penguji1_nidn,
+        ]) {
+          const lecId = await resolveUserId(conn, lecNidn);
+          if (lecId) {
+            await insertNotification(
+              conn,
+              lecId,
+              "SIDANG_JUDUL_DITOLAK",
+              lecturerMsg,
+              `/pembimbing/sidang/${skripsiId}`,
+            );
+          }
+        }
       }
       await conn.commit();
       txStarted = false;
@@ -989,84 +1303,42 @@ exports.submitHasilPenilaian = async (req, res, next) => {
       });
     }
 
-    // Detect re-exam: a prior sidang exists for this student (ujian_ke >= 2)
-    const [[priorSidang]] = await conn.query(
-      `SELECT id FROM sidang WHERE skripsi_id = ? AND id != ? LIMIT 1`,
-      [skripsiId, sidang.id],
+    // One revisi per sidang: an ujian ulang gets its own revisi, and the earlier
+    // attempt's revisi stays as history.
+    const [[existingRevisi]] = await conn.query(
+      `SELECT id FROM revisi_pasca_sidang WHERE sidang_id = ? LIMIT 1`,
+      [sidang.id],
     );
-    const isUjianUlang = !!priorSidang;
-
-    if (isUjianUlang && hasilSidang === "LULUS") {
-      // Re-exam passed: reset revisi_pasca_sidang so student goes through revisi again
-      const [[existingRevisi]] = await conn.query(
-        `SELECT id FROM revisi_pasca_sidang WHERE sidang_id = ? LIMIT 1`,
+    if (!existingRevisi) {
+      await conn.query(
+        `INSERT INTO revisi_pasca_sidang (sidang_id) VALUES (?)`,
         [sidang.id],
       );
-      if (existingRevisi) {
-        const [stageRows] = await conn.query(
-          `SELECT id FROM revisi_pasca_sidang_stages WHERE revisi_id = ?`,
-          [existingRevisi.id],
-        );
-        const stageIds = stageRows.map((r) => r.id);
-        if (stageIds.length > 0) {
-          await conn.query(
-            `DELETE FROM revisi_pasca_sidang_reviews WHERE stage_id IN (?)`,
-            [stageIds],
-          );
-          await conn.query(
-            `DELETE FROM revisi_pasca_sidang_submissions WHERE stage_id IN (?)`,
-            [stageIds],
-          );
-          await conn.query(
-            `DELETE FROM revisi_pasca_sidang_stages WHERE revisi_id = ?`,
-            [existingRevisi.id],
-          );
-        }
-        await conn.query(
-          `DELETE FROM revisi_pasca_sidang_files WHERE revisi_id = ?`,
-          [existingRevisi.id],
-        );
-        await conn.query(
-          `UPDATE revisi_pasca_sidang SET sidang_id = ?, is_completed = 0, updated_at = NOW() WHERE id = ?`,
-          [sidang.id, existingRevisi.id],
-        );
-        const pg2UserId = await resolveUserId(conn, sidang.penguji2_nidn);
-        await conn.query(
-          `INSERT INTO revisi_pasca_sidang_stages (revisi_id, signer_role, user_id)
-           VALUES (?, 'PENGUJI_2', ?)`,
-          [existingRevisi.id, pg2UserId],
-        );
-      }
     }
 
-    // Auto-init revisi pasca sidang for original sidang (existence-guarded; re-exam resets above handle it)
-    if (!isUjianUlang) {
-      const [[existingRevisi]] = await conn.query(
-        `SELECT id FROM revisi_pasca_sidang WHERE sidang_id = ? LIMIT 1`,
-        [sidang.id],
-      );
-      if (!existingRevisi) {
-        await conn.query(
-          `INSERT INTO revisi_pasca_sidang (sidang_id) VALUES (?)`,
-          [sidang.id],
-        );
-      }
-    }
-
-    // Notify student + all 4 participants of LULUS / TIDAK_LULUS result
+    // Notify student + all participants of the LULUS / TIDAK_LULUS / JUDUL_DITERIMA result
     const notifType =
-      hasilSidang === "LULUS" ? "SIDANG_LULUS" : "SIDANG_TIDAK_LULUS";
+      hasilSidang === "JUDUL_DITERIMA"
+        ? "SIDANG_JUDUL_DITERIMA"
+        : hasilSidang === "LULUS"
+          ? "SIDANG_LULUS"
+          : "SIDANG_TIDAK_LULUS";
     const studentSidangLink = `/student/sidang`;
     const lecturerSidangLink = `/pembimbing/sidang/${skripsiId}`;
+    const judulBaruNote = judulBaruValue
+      ? ` Judul perlu diubah menjadi: "${judulBaruValue}".`
+      : "";
     const [[studentRow]] = await conn.query(
       `SELECT id FROM users WHERE npm = ? AND is_active = 1 LIMIT 1`,
       [sidang.npm],
     );
     if (studentRow) {
       const studentMsg =
-        hasilSidang === "LULUS"
-          ? `Selamat! Anda dinyatakan LULUS dalam sidang skripsi dengan nilai ${rata.toFixed(2)} (${grade}).`
-          : "Anda dinyatakan TIDAK LULUS dalam sidang skripsi. Anda dapat mengikuti ujian ulang.";
+        hasilSidang === "JUDUL_DITERIMA"
+          ? `Selamat! Judul Anda diterima dalam seminar proposal. Silakan lanjut ke revisi.${judulBaruNote}`
+          : hasilSidang === "LULUS"
+            ? `Selamat! Anda dinyatakan LULUS dalam sidang skripsi.`
+            : "Anda dinyatakan TIDAK LULUS dalam sidang skripsi. Anda dapat mengikuti ujian ulang.";
       await insertNotification(
         conn,
         studentRow.id,
@@ -1076,9 +1348,11 @@ exports.submitHasilPenilaian = async (req, res, next) => {
       );
     }
     const lecturerMsg =
-      hasilSidang === "LULUS"
-        ? `Sidang skripsi ${sidang.nama_mahasiswa} telah selesai dengan hasil LULUS (nilai: ${rata.toFixed(2)}, grade: ${grade}).`
-        : `Sidang skripsi ${sidang.nama_mahasiswa} telah selesai dengan hasil TIDAK LULUS.`;
+      hasilSidang === "JUDUL_DITERIMA"
+        ? `Seminar proposal ${sidang.nama_mahasiswa} telah selesai: judul diterima (nilai: ${rata.toFixed(2)}, grade: ${grade}).${judulBaruNote}`
+        : hasilSidang === "LULUS"
+          ? `Sidang skripsi ${sidang.nama_mahasiswa} telah selesai dengan hasil LULUS (nilai: ${rata.toFixed(2)}, grade: ${grade}).`
+          : `Sidang skripsi ${sidang.nama_mahasiswa} telah selesai dengan hasil TIDAK LULUS.`;
     for (const lecNidn of [
       sidang.pembimbing1_nidn,
       sidang.pembimbing2_nidn,
@@ -1110,68 +1384,77 @@ exports.submitHasilPenilaian = async (req, res, next) => {
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    conn?.release();
   }
 };
 
-async function generateAndStoreNotulen(conn, sidang, hasilSidang) {
-  try {
-    const [notulenRows] = await conn.query(
-      `SELECT role, note FROM sidang_notulen WHERE sidang_id = ? AND submitted_at IS NOT NULL`,
-      [sidang.id],
+// Fatal like Berita Acara: both notulen are required documents, so a generation failure rolls
+// back hasil-penilaian instead of completing the sidang with a notulen that has no file.
+async function buildNotulenFiles(sidang, hasilSidang, notulenRows) {
+  const files = [];
+  const tanggalFormatted = sidang.tanggal_sidang
+    ? formatTanggal(new Date(sidang.tanggal_sidang))
+    : "";
+
+  for (const row of notulenRows) {
+    const role = row.role;
+    const mahasiswa = {
+      npm: sidang.npm,
+      nama: sidang.nama_mahasiswa,
+      programStudi: sidang.program_studi_nama,
+      judulSkripsi: sidang.judul_skripsi,
+    };
+    const pembimbing = {
+      pertama: sidang.pembimbing1_nama,
+      kedua: sidang.pembimbing2_nama,
+    };
+    const namaPenguji =
+      role === "PENGUJI_1" ? sidang.penguji1_nama : sidang.penguji2_nama;
+
+    // Signed only when the penguji approves the student's revision (revisiPascaSidang.reviewRevisi)
+    const outputBuffer = isSeminarSidang(sidang)
+      ? await generateNotulenSeminarProposalFTI({
+          mahasiswa,
+          pembimbing,
+          tanggalSeminar: tanggalFormatted,
+          hasilSeminar: HASIL_SEMINAR_LABEL[hasilSidang],
+          penguji: { nama: namaPenguji, signatureBase64: null },
+          note: row.note,
+        })
+      : await generateNotulenPengujiFTI({
+          mahasiswa,
+          pembimbing,
+          tanggalSidang: tanggalFormatted,
+          hasilSidang: hasilSidang === "LULUS" ? "Lulus" : "Tidak Lulus",
+          penguji: {
+            role: NOTULEN_ROLE_LABEL[role],
+            nama: namaPenguji,
+            signatureBase64: null,
+          },
+          note: row.note,
+        });
+    files.push({
+      role,
+      fileName: `Notulen_${role}_${sidang.npm}.pdf`,
+      base64: Buffer.from(outputBuffer).toString("base64"),
+    });
+  }
+  return files;
+}
+
+async function storeNotulenFiles(conn, sidang, hasilSidang, files) {
+  for (const file of files) {
+    await conn.query(
+      `UPDATE sidang_notulen
+       SET hasil_sidang = ?, file_content = ?, file_name = ?, updated_at = NOW()
+       WHERE sidang_id = ? AND role = ?`,
+      [hasilSidang, file.base64, file.fileName, sidang.id, file.role],
     );
-    if (notulenRows.length === 0) return;
-
-    const tanggalFormatted = sidang.tanggal_sidang
-      ? formatTanggal(new Date(sidang.tanggal_sidang))
-      : "";
-
-    for (const row of notulenRows) {
-      const role = row.role;
-
-      const outputBuffer = await generateNotulenPengujiFTI({
-        mahasiswa: {
-          npm: sidang.npm,
-          nama: sidang.nama_mahasiswa,
-          programStudi: sidang.program_studi_nama,
-          judulSkripsi: sidang.judul_skripsi,
-        },
-        pembimbing: {
-          pertama: sidang.pembimbing1_nama,
-          kedua: sidang.pembimbing2_nama,
-        },
-        tanggalSidang: tanggalFormatted,
-        hasilSidang: hasilSidang === "LULUS" ? "Lulus" : "Tidak Lulus",
-        penguji: {
-          role: NOTULEN_ROLE_LABEL[role],
-          nama:
-            role === "PENGUJI_1" ? sidang.penguji1_nama : sidang.penguji2_nama,
-          // Signed only when the penguji approves the student's revision (revisiPascaSidang.reviewRevisi)
-          signatureBase64: null,
-        },
-        note: row.note,
-      });
-      const fileBase64 = Buffer.from(outputBuffer).toString("base64");
-      await conn.query(
-        `UPDATE sidang_notulen
-         SET hasil_sidang = ?, file_content = ?, file_name = ?, updated_at = NOW()
-         WHERE sidang_id = ? AND role = ?`,
-        [
-          hasilSidang,
-          fileBase64,
-          `Notulen_${role}_${sidang.npm}.pdf`,
-          sidang.id,
-          role,
-        ],
-      );
-    }
-  } catch (err) {
-    console.error("generateAndStoreNotulen error (non-fatal):", err);
   }
 }
 
-async function generateAndStoreBeritaAcara(
-  conn,
+async function buildBeritaAcaraFile(
+  queryable,
   sidang,
   { hasilSidang, catatanPenguji, nilaiUjian },
 ) {
@@ -1198,7 +1481,7 @@ async function generateAndStoreBeritaAcara(
   // Get signatures for all four lecturer participants from SIMIKO.
   async function getSig(nidn) {
     if (!nidn) return null;
-    const [[row]] = await conn.query(
+    const [[row]] = await queryable.query(
       `SELECT dsnTtd AS signature_image
        FROM widya_miko.m_dosen
        WHERE dsnId = ?
@@ -1208,11 +1491,12 @@ async function generateAndStoreBeritaAcara(
     return row?.signature_image ?? null;
   }
 
+  const isSeminar = isSeminarSidang(sidang);
   const [sig1, sig2, sigPg1, sigPg2] = await Promise.all([
     getSig(sidang.pembimbing1_nidn),
     getSig(sidang.pembimbing2_nidn),
     getSig(sidang.penguji1_nidn),
-    getSig(sidang.penguji2_nidn),
+    isSeminar ? null : getSig(sidang.penguji2_nidn),
   ]);
 
   assertSignatures([
@@ -1226,40 +1510,68 @@ async function generateAndStoreBeritaAcara(
       nama: sidang.pembimbing2_nama,
       signatureImage: sig2,
     },
-    { role: "Penguji 1", nama: sidang.penguji1_nama, signatureImage: sigPg1 },
-    { role: "Penguji 2", nama: sidang.penguji2_nama, signatureImage: sigPg2 },
+    isSeminar
+      ? { role: "Penguji", nama: sidang.penguji1_nama, signatureImage: sigPg1 }
+      : { role: "Penguji 1", nama: sidang.penguji1_nama, signatureImage: sigPg1 },
+    ...(isSeminar
+      ? []
+      : [
+          {
+            role: "Penguji 2",
+            nama: sidang.penguji2_nama,
+            signatureImage: sigPg2,
+          },
+        ]),
   ]);
 
-  const outputBuffer =
-    await generateBeritaAcaraHasilUjianSkripsiKomprehensifFTI({
-      hari: hariStr,
-      tanggalUjian: tanggalStr,
-      waktu: waktuStr,
-      mahasiswa: {
-        nama: sidang.nama_mahasiswa,
-        npm: sidang.npm,
-        programStudi: sidang.program_studi_nama,
-        judulSkripsi: sidang.judul_skripsi,
-      },
-      ujianKe: ujianKeStr,
-      nilaiUjian,
-      hasilUjian: hasilSidang === "LULUS" ? "Lulus" : "Tidak Lulus",
-      tanggalDokumen: tanggalStr,
-      catatanMajelisPenguji: catatanPenguji ?? "",
-      majelisPenguji: {
-        ketua: { nama: sidang.pembimbing1_nama, signatureBase64: sig1 },
-        sekretaris: { nama: sidang.pembimbing2_nama, signatureBase64: sig2 },
-        pengujiUtama: { nama: sidang.penguji1_nama, signatureBase64: sigPg1 },
-        anggotaPenguji: { nama: sidang.penguji2_nama, signatureBase64: sigPg2 },
-      },
-    });
-  const fileBase64 = Buffer.from(outputBuffer).toString("base64");
-  const fileName = `Berita_Acara_${sidang.npm}.pdf`;
+  const beritaAcaraData = {
+    hari: hariStr,
+    tanggalUjian: tanggalStr,
+    waktu: waktuStr,
+    mahasiswa: {
+      nama: sidang.nama_mahasiswa,
+      npm: sidang.npm,
+      programStudi: sidang.program_studi_nama,
+      judulSkripsi: sidang.judul_skripsi,
+    },
+    ujianKe: ujianKeStr,
+    nilaiUjian,
+    tanggalDokumen: tanggalStr,
+    catatanMajelisPenguji: catatanPenguji ?? "",
+  };
+  const ketua = { nama: sidang.pembimbing1_nama, signatureBase64: sig1 };
+  const sekretaris = { nama: sidang.pembimbing2_nama, signatureBase64: sig2 };
+  const outputBuffer = isSeminar
+    ? await generateBeritaAcaraHasilSeminarProposalFTI({
+        ...beritaAcaraData,
+        hasilSeminar: HASIL_SEMINAR_LABEL[hasilSidang],
+        majelisPenguji: {
+          ketua,
+          sekretaris,
+          penguji: { nama: sidang.penguji1_nama, signatureBase64: sigPg1 },
+        },
+      })
+    : await generateBeritaAcaraHasilUjianSkripsiKomprehensifFTI({
+        ...beritaAcaraData,
+        hasilUjian: hasilSidang === "LULUS" ? "Lulus" : "Tidak Lulus",
+        majelisPenguji: {
+          ketua,
+          sekretaris,
+          pengujiUtama: { nama: sidang.penguji1_nama, signatureBase64: sigPg1 },
+          anggotaPenguji: { nama: sidang.penguji2_nama, signatureBase64: sigPg2 },
+        },
+      });
+  return {
+    fileName: `Berita_Acara_${sidang.npm}.pdf`,
+    base64: Buffer.from(outputBuffer).toString("base64"),
+  };
+}
 
+async function storeBeritaAcaraFile(conn, sidang, file) {
   await conn.query(`DELETE FROM sidang_files WHERE sidang_id = ?`, [sidang.id]);
   await conn.query(
     `INSERT INTO sidang_files (sidang_id, file_name, file_content) VALUES (?, ?, ?)`,
-    [sidang.id, fileName, fileBase64],
+    [sidang.id, file.fileName, file.base64],
   );
 }
 
@@ -1287,16 +1599,17 @@ exports.getLecturerSidang = async (req, res, next) => {
     }
 
     const whereStatus = status ? `AND s.status = ?` : "";
-    const params = [nidn, nidn, nidn, nidn, nidn, nidn, nidn, nidn, nidn, nidn];
+    const params = Array(14).fill(nidn);
     if (status) params.push(status);
 
     const [rows] = await db.query(
       `SELECT
         s.id,
         s.skripsi_id,
+        s.jenis,
         m.npm,
         m.nama AS nama_mahasiswa,
-        sk.judul AS judul_skripsi,
+        COALESCE(lanjutan.judul_seminar, sk.judul) AS judul_skripsi,
         s.status,
         psk_k.tanggal_sidang,
         psk_k.waktu_sidang,
@@ -1318,6 +1631,7 @@ exports.getLecturerSidang = async (req, res, next) => {
       LEFT JOIN pengajuan_sidang_kaprodi psk_k
              ON psk_k.pengajuan_sidang_id = s.pengajuan_sidang_id
       LEFT JOIN sidang_hasil_penilaian shp ON shp.sidang_id = s.id
+      LEFT JOIN pengajuan_sk_skripsi_lanjutan lanjutan ON lanjutan.seminar_sidang_id = s.id
       LEFT JOIN sidang_penilaian sp
         ON sp.sidang_id = s.id
         AND sp.role = CASE
@@ -1339,7 +1653,7 @@ exports.getLecturerSidang = async (req, res, next) => {
       )
       ${whereStatus}
       ORDER BY s.created_at DESC`,
-      [...params, nidn, nidn, nidn, nidn],
+      params,
     );
 
     return res.json({ ok: true, data: rows });
@@ -1383,6 +1697,10 @@ exports.getKaprodiSidang = async (req, res, next) => {
       periodConditions.push("ssp.periode_akademik = ?");
       periodParams.push(String(periodeAkademik));
     }
+    if (["SKRIPSI", "SEMINAR_BISNIS_DIGITAL"].includes(req.query.jenis)) {
+      periodConditions.push("s.jenis = ?");
+      periodParams.push(req.query.jenis);
+    }
     const searchCondition = q
       ? "AND (m.nama LIKE ? OR m.npm LIKE ? OR sk.judul LIKE ?)"
       : "";
@@ -1405,11 +1723,11 @@ exports.getKaprodiSidang = async (req, res, next) => {
 
     const [rows] = await db.query(
       `SELECT
-         s.id, s.skripsi_id, s.nomor_surat,
+         s.id, s.skripsi_id, s.jenis, s.nomor_surat,
          m.npm, m.nama AS nama_mahasiswa,
          prog.id   AS program_studi_id,
          prog.nama AS program_studi_nama,
-         sk.judul  AS judul_skripsi,
+         COALESCE(lanjutan.judul_seminar, sk.judul) AS judul_skripsi,
          ps.ujian_ke,
          s.status, psk_k.tanggal_sidang, psk_k.waktu_sidang, psk_k.tempat_sidang,
          sk.pembimbing1_nidn, d1.nama   AS pembimbing1_nama,
@@ -1430,6 +1748,7 @@ exports.getKaprodiSidang = async (req, res, next) => {
        LEFT JOIN dosen d_pg2 ON d_pg2.nidn = psk_k.penguji2_nidn
        LEFT JOIN pengajuan_sidang ps ON ps.id = s.pengajuan_sidang_id
        LEFT JOIN sidang_hasil_penilaian shp ON shp.sidang_id = s.id
+       LEFT JOIN pengajuan_sk_skripsi_lanjutan lanjutan ON lanjutan.seminar_sidang_id = s.id
        LEFT JOIN sidang_submission_period ssp ON ssp.id = ps.sidang_submission_period_id
        WHERE prog.id IN (${placeholders})
          AND (? IS NULL OR s.status = ?)
@@ -1449,8 +1768,10 @@ exports.getKaprodiSidang = async (req, res, next) => {
 };
 
 async function resolveSidangFileAccess(req, sidang) {
-  if (req.user.hasRole("SEKRETARIAT") || req.user.hasRole("KAPRODI"))
-    return true;
+  if (req.user.hasRole("SEKRETARIAT")) return true;
+  if (req.user.hasRole("KAPRODI")) {
+    return isKaprodiOfProgramStudi(req.user.id, sidang.program_studi_id);
+  }
   if (req.user.hasRole("STUDENT")) {
     const npm = await getStudentNpm(req.user.id);
     return npm === sidang.npm;
@@ -1464,7 +1785,7 @@ function sendPdf(res, fileRow, downloadFileName) {
   res.setHeader("Content-Type", MIME_PDF);
   res.setHeader(
     "Content-Disposition",
-    `attachment; filename="${downloadFileName ?? fileRow.file_name}"`,
+    attachmentDisposition(downloadFileName ?? fileRow.file_name),
   );
   return res.send(buffer);
 }
@@ -1481,18 +1802,7 @@ exports.getBeritaAcara = async (req, res, next) => {
       return res.status(400).json({ ok: false, message: "Invalid skripsiId" });
     }
 
-    const [[sidang]] = await db.query(
-      `SELECT s.id, s.skripsi_id, s.pengajuan_sidang_id, s.status,
-              m.npm, m.nama AS nama_mahasiswa, sk.pembimbing1_nidn, sk.pembimbing2_nidn,
-              psk_k.penguji1_nidn, psk_k.penguji2_nidn
-       FROM sidang s
-       JOIN skripsi sk ON sk.id = s.skripsi_id
-       JOIN mahasiswa m ON m.npm = sk.npm
-       LEFT JOIN pengajuan_sidang_kaprodi psk_k
-              ON psk_k.pengajuan_sidang_id = s.pengajuan_sidang_id
-       WHERE s.skripsi_id = ? ORDER BY s.id DESC LIMIT 1`,
-      [skripsiId],
-    );
+    const sidang = await getSidangForFileAccess(skripsiId, req.query);
     if (!sidang) {
       return res
         .status(404)
@@ -1539,18 +1849,7 @@ exports.getHasilPenilaianFile = async (req, res, next) => {
       return res.status(400).json({ ok: false, message: "Invalid skripsiId" });
     }
 
-    const [[sidang]] = await db.query(
-      `SELECT s.id, s.skripsi_id, s.pengajuan_sidang_id, s.status,
-              m.npm, m.nama AS nama_mahasiswa, sk.pembimbing1_nidn, sk.pembimbing2_nidn,
-              psk_k.penguji1_nidn, psk_k.penguji2_nidn
-       FROM sidang s
-       JOIN skripsi sk ON sk.id = s.skripsi_id
-       JOIN mahasiswa m ON m.npm = sk.npm
-       LEFT JOIN pengajuan_sidang_kaprodi psk_k
-              ON psk_k.pengajuan_sidang_id = s.pengajuan_sidang_id
-       WHERE s.skripsi_id = ? ORDER BY s.id DESC LIMIT 1`,
-      [skripsiId],
-    );
+    const sidang = await getSidangForFileAccess(skripsiId, req.query);
     if (!sidang) {
       return res
         .status(404)
@@ -1619,18 +1918,7 @@ exports.getPenilaianFile = async (req, res, next) => {
       });
     }
 
-    const [[sidang]] = await db.query(
-      `SELECT s.id, s.skripsi_id, s.pengajuan_sidang_id, s.status,
-              m.npm, m.nama AS nama_mahasiswa, sk.pembimbing1_nidn, sk.pembimbing2_nidn,
-              psk_k.penguji1_nidn, psk_k.penguji2_nidn
-       FROM sidang s
-       JOIN skripsi sk ON sk.id = s.skripsi_id
-       JOIN mahasiswa m ON m.npm = sk.npm
-       LEFT JOIN pengajuan_sidang_kaprodi psk_k
-              ON psk_k.pengajuan_sidang_id = s.pengajuan_sidang_id
-       WHERE s.skripsi_id = ? ORDER BY s.id DESC LIMIT 1`,
-      [skripsiId],
-    );
+    const sidang = await getSidangForFileAccess(skripsiId, req.query);
     if (!sidang) {
       return res
         .status(404)
@@ -1685,18 +1973,7 @@ exports.getNotulenFile = async (req, res, next) => {
       });
     }
 
-    const [[sidang]] = await db.query(
-      `SELECT s.id, s.skripsi_id, s.pengajuan_sidang_id, s.status,
-              m.npm, m.nama AS nama_mahasiswa, sk.pembimbing1_nidn, sk.pembimbing2_nidn,
-              psk_k.penguji1_nidn, psk_k.penguji2_nidn
-       FROM sidang s
-       JOIN skripsi sk ON sk.id = s.skripsi_id
-       JOIN mahasiswa m ON m.npm = sk.npm
-       LEFT JOIN pengajuan_sidang_kaprodi psk_k
-              ON psk_k.pengajuan_sidang_id = s.pengajuan_sidang_id
-       WHERE s.skripsi_id = ? ORDER BY s.id DESC LIMIT 1`,
-      [skripsiId],
-    );
+    const sidang = await getSidangForFileAccess(skripsiId, req.query);
     if (!sidang) {
       return res
         .status(404)
@@ -1708,7 +1985,7 @@ exports.getNotulenFile = async (req, res, next) => {
     }
 
     const [[fileRow]] = await db.query(
-      `SELECT file_name, file_content FROM sidang_notulen WHERE sidang_id = ? AND role = ? AND submitted_at IS NOT NULL LIMIT 1`,
+      `SELECT file_name, file_content FROM sidang_notulen WHERE sidang_id = ? AND role = ? AND submitted_at IS NOT NULL AND file_content IS NOT NULL LIMIT 1`,
       [sidang.id, role],
     );
     if (!fileRow) {
@@ -1758,11 +2035,11 @@ exports.getSekretariatSidang = async (req, res, next) => {
 
     const [rows] = await db.query(
       `SELECT
-         s.id, s.skripsi_id, s.nomor_surat,
+         s.id, s.skripsi_id, s.jenis, s.nomor_surat,
          m.npm, m.nama AS nama_mahasiswa,
          prog.id   AS program_studi_id,
          prog.nama AS program_studi_nama,
-         sk.judul  AS judul_skripsi,
+         COALESCE(lanjutan.judul_seminar, sk.judul) AS judul_skripsi,
          ps.ujian_ke,
          s.status, psk_k.tanggal_sidang, psk_k.waktu_sidang, psk_k.tempat_sidang,
          sk.pembimbing1_nidn, d1.nama   AS pembimbing1_nama,
@@ -1783,6 +2060,7 @@ exports.getSekretariatSidang = async (req, res, next) => {
        LEFT JOIN dosen d_pg2 ON d_pg2.nidn = psk_k.penguji2_nidn
        LEFT JOIN pengajuan_sidang ps ON ps.id = s.pengajuan_sidang_id
        LEFT JOIN sidang_hasil_penilaian shp ON shp.sidang_id = s.id
+       LEFT JOIN pengajuan_sk_skripsi_lanjutan lanjutan ON lanjutan.seminar_sidang_id = s.id
        WHERE (? IS NULL OR s.status = ?)
          AND (? IS NULL OR prog.id = ?)
        ORDER BY s.created_at DESC`,

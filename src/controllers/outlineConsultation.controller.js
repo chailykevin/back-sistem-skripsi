@@ -1,15 +1,23 @@
 ﻿const db = require("../db");
+const { attachmentDisposition } = require("../utils/contentDisposition");
 const { insertNotification } = require("../utils/notify");
 const { parsePagination, listResponse } = require("../utils/pagination");
-const path = require("path");
+const { UPLOAD_RULES, validateUpload } = require("../utils/upload");
+const { mimeFromFileName } = require("../utils/mime");
 const {
   generateKartuKonsultasiOutlineFTI,
 } = require("../services/generateKartuKonsultasiOutlineFTI.js");
 const {
-  generateHalamanPersetujuanJudulDesainSkripsiFTI,
-} = require("../services/generateHalamanPersetujuanJudulDesainSkripsiFTI.js");
+  generateHalamanPersetujuanFile,
+  getSkPenulisanNameForOutline,
+} = require("../services/skPenulisan.service");
 const { getStudentNpm, getLecturerNidn, getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity");
-const { assertSignatures } = require("../utils/signature");
+const { getSkSubmissionPeriod } = require("../services/outlineSubmissionPeriod.service");
+const { getCurrentOutlineId } = require("../services/outline.service");
+const { hasSignature, assertSignatures } = require("../utils/signature");
+const {
+  resolveActiveKonsultasiOutlineStage: resolveActiveStage,
+} = require("../utils/workflowStage");
 
 function buildKartuFileName(npm, namaMahasiswa, suffix) {
   const safeNpm = String(npm ?? "")
@@ -29,10 +37,19 @@ function buildKartuPreviewFileName(npm, namaMahasiswa) {
   );
 }
 
-async function getKartuByOutlineId(outlineId) {
-  const [rows] = await db.query(
-    `SELECT
-       k.*,
+// Kartu columns safe to put in a JSON response: no generated PDF content and no signatures
+// (signatures only ever go into the PDF generator).
+const KARTU_RESPONSE_COLUMNS = `
+       k.id,
+       k.outline_id,
+       k.is_completed,
+       k.completed_at,
+       k.file_name,
+       k.mime_type,
+       k.generated_at,
+       k.created_at,
+       k.updated_at,
+       CASE WHEN k.file_content IS NULL THEN 0 ELSE 1 END AS has_kartu_file,
        o.pembimbing1_nidn  AS pembimbing1_nidn,
        o.pembimbing2_nidn  AS pembimbing2_nidn,
        o.program_studi_id  AS program_studi_id,
@@ -41,17 +58,20 @@ async function getKartuByOutlineId(outlineId) {
        ps.nama             AS program_studi_nama,
        o.judul             AS judul_skripsi,
        d1.nama             AS pembimbing1_nama,
-       d2.nama             AS pembimbing2_nama,
-       sd1.dsnTtd AS pembimbing1_signature,
-       sd2.dsnTtd AS pembimbing2_signature
+       d2.nama             AS pembimbing2_nama`;
+
+const KARTU_RESPONSE_JOINS = `
      FROM kartu_konsultasi_outline k
      JOIN outline o ON o.id = k.outline_id
      JOIN mahasiswa m ON m.npm = o.npm
      JOIN program_studi ps ON ps.id = o.program_studi_id
      LEFT JOIN dosen d1 ON d1.nidn = o.pembimbing1_nidn
-     LEFT JOIN dosen d2 ON d2.nidn = o.pembimbing2_nidn
-     LEFT JOIN widya_miko.m_dosen sd1 ON sd1.dsnId = o.pembimbing1_nidn
-     LEFT JOIN widya_miko.m_dosen sd2 ON sd2.dsnId = o.pembimbing2_nidn
+     LEFT JOIN dosen d2 ON d2.nidn = o.pembimbing2_nidn`;
+
+async function getKartuByOutlineId(outlineId) {
+  const [rows] = await db.query(
+    `SELECT ${KARTU_RESPONSE_COLUMNS}
+     ${KARTU_RESPONSE_JOINS}
      WHERE k.outline_id = ?
      LIMIT 1`,
     [outlineId],
@@ -59,52 +79,25 @@ async function getKartuByOutlineId(outlineId) {
   return rows[0] ?? null;
 }
 
-function resolveActiveStage(stages, isCompleted) {
-  const p2 = stages.find((s) => s.stage === "PEMBIMBING_2") ?? null;
-  const p1 = stages.find((s) => s.stage === "PEMBIMBING_1") ?? null;
+async function isKaprodiOfProdi(req, programStudiId) {
+  if (!hasRole(req, "KAPRODI")) return false;
+  const staffUsrId = await getStaffUsrId(req.user.id);
+  if (!staffUsrId) return false;
+  const programStudiIds = await getKaprodiProgramStudiIds(staffUsrId);
+  return programStudiIds.includes(Number(programStudiId));
+}
 
-  if (isCompleted || p1?.current_status === "ACCEPTED") {
-    return {
-      activeStage: p1?.stage ?? "PEMBIMBING_1",
-      activeStatus: p1?.current_status ?? "ACCEPTED",
-      isCompleted: true,
-      stageRow: p1,
-    };
+// Student owner, either assigned pembimbing, or the Kaprodi of the student's prodi.
+async function canAccessOutlineConsultation(req, { npm, pembimbing1Nidn, pembimbing2Nidn, programStudiId }) {
+  if (req.user.userType === "STUDENT") {
+    const studentNpm = await getStudentNpm(req.user.id);
+    return Boolean(studentNpm) && studentNpm === npm;
   }
-
-  if (!p2) {
-    return {
-      activeStage: null,
-      activeStatus: null,
-      isCompleted: false,
-      stageRow: null,
-    };
+  const nidn = await getLecturerNidn(req.user.id);
+  if (nidn && (nidn === pembimbing1Nidn || nidn === pembimbing2Nidn)) {
+    return true;
   }
-
-  if (p2.current_status !== "CONTINUE") {
-    return {
-      activeStage: "PEMBIMBING_2",
-      activeStatus: p2.current_status,
-      isCompleted: false,
-      stageRow: p2,
-    };
-  }
-
-  if (!p1) {
-    return {
-      activeStage: null,
-      activeStatus: null,
-      isCompleted: false,
-      stageRow: null,
-    };
-  }
-
-  return {
-    activeStage: "PEMBIMBING_1",
-    activeStatus: p1.current_status,
-    isCompleted: false,
-    stageRow: p1,
-  };
+  return isKaprodiOfProdi(req, programStudiId);
 }
 
 const TITLE_CHANGE_PENDING_STATUSES = [
@@ -139,8 +132,27 @@ async function getTitleChangesByOutlineId(conn, outlineId) {
   return rows;
 }
 
+const SUBMITTABLE_STAGE_STATUSES = ["WAITING_SUBMISSION", "NEED_REVISION"];
+
+const STAGE_FILTERS = ["PEMBIMBING_2", "PEMBIMBING_1"];
+const STATUS_FILTERS = [
+  "WAITING_SUBMISSION",
+  "SUBMITTED",
+  "NEED_REVISION",
+  "CONTINUE",
+  "ACCEPTED",
+];
+
+// `?stage=` / `?status=` on the list endpoints; an unknown value is ignored on its own and never
+// switches off the other filter.
+function matchesActiveFilter(row, stage, status) {
+  if (STAGE_FILTERS.includes(stage) && row.active_stage !== stage) return false;
+  if (STATUS_FILTERS.includes(status) && row.active_status !== status) return false;
+  return true;
+}
+
 function canReviewStageStatus(stageStatus) {
-  return stageStatus === "SUBMITTED" || stageStatus === "IN_REVIEW";
+  return stageStatus === "SUBMITTED";
 }
 
 function hasRole(req, role) {
@@ -182,14 +194,16 @@ function getDecisionLabel(status) {
   return status ?? "";
 }
 
-async function getKartuLogs(queryable, kartuId) {
+// Every review is a kartu row; the PDF table grows onto more pages as needed. Signatures are only
+// selected for PDF generation, never for a response.
+async function getKartuLogs(queryable, kartuId, { withSignatures = false } = {}) {
   const [logs] = await queryable.query(
     `SELECT
        r.id,
        s.stage,
        r.submission_no,
        d.nama   AS reviewer_nama,
-       sd.dsnTtd AS reviewer_signature,
+       ${withSignatures ? "sd.dsnTtd AS reviewer_signature," : ""}
        r.decision_status AS status,
        r.catatan_kartu,
        r.reviewed_at AS logged_at,
@@ -204,64 +218,14 @@ async function getKartuLogs(queryable, kartuId) {
      LEFT JOIN konsultasi_outline_review_file rf
        ON rf.konsultasi_outline_review_id = r.id
      WHERE s.kartu_konsultasi_outline_id = ?
-     ORDER BY r.reviewed_at ASC, r.id ASC
-     LIMIT 18`,
+     ORDER BY r.reviewed_at ASC, r.id ASC`,
     [kartuId],
   );
   return logs;
 }
 
-async function generateAndStoreFinalKartuDocx(
-  queryable,
-  { kartuId, outlineId, generatedByUserId },
-) {
-  const [kartuRows] = await queryable.query(
-    `SELECT
-       k.*,
-       o.pembimbing1_nidn  AS pembimbing1_nidn,
-       o.pembimbing2_nidn  AS pembimbing2_nidn,
-       o.program_studi_id  AS program_studi_id,
-       m.npm               AS npm,
-       m.nama              AS nama_mahasiswa,
-       ps.nama             AS program_studi_nama,
-       o.judul             AS judul_skripsi,
-       d1.nama             AS pembimbing1_nama,
-       d2.nama             AS pembimbing2_nama,
-       CASE WHEN st1.current_status = 'ACCEPTED'
-         THEN sd1.dsnTtd ELSE NULL END AS pembimbing1_signature,
-       CASE WHEN st2.current_status = 'CONTINUE'
-         THEN sd2.dsnTtd ELSE NULL END AS pembimbing2_signature
-     FROM kartu_konsultasi_outline k
-     JOIN outline o ON o.id = k.outline_id
-     JOIN mahasiswa m ON m.npm = o.npm
-     JOIN program_studi ps ON ps.id = o.program_studi_id
-     LEFT JOIN dosen d1 ON d1.nidn = o.pembimbing1_nidn
-     LEFT JOIN dosen d2 ON d2.nidn = o.pembimbing2_nidn
-     LEFT JOIN konsultasi_outline_stage st1
-       ON st1.kartu_konsultasi_outline_id = k.id
-       AND st1.stage = 'PEMBIMBING_1'
-       AND st1.pembimbing_nidn = o.pembimbing1_nidn
-     LEFT JOIN konsultasi_outline_stage st2
-       ON st2.kartu_konsultasi_outline_id = k.id
-       AND st2.stage = 'PEMBIMBING_2'
-       AND st2.pembimbing_nidn = o.pembimbing2_nidn
-     LEFT JOIN widya_miko.m_dosen sd1 ON sd1.dsnId = o.pembimbing1_nidn
-     LEFT JOIN widya_miko.m_dosen sd2 ON sd2.dsnId = o.pembimbing2_nidn
-     WHERE k.id = ?
-     LIMIT 1`,
-
-    [kartuId],
-  );
-  const kartu = kartuRows[0] ?? null;
-  if (!kartu) {
-    const err = new Error("Kartu not found");
-    err.statusCode = 404;
-    throw err;
-  }
-
-  const logs = await getKartuLogs(queryable, kartu.id);
-
-  const dataKartuKonsultasiOutlineFTI = {
+function buildKartuPdfData(kartu, logs) {
+  return {
     mahasiswa: {
       nama: kartu.nama_mahasiswa,
       nomorPokok: kartu.npm,
@@ -284,48 +248,234 @@ async function generateAndStoreFinalKartuDocx(
       signatureBase64: log.reviewer_signature,
     })),
   };
-  const outputBuffer = await generateKartuKonsultasiOutlineFTI(
-    dataKartuKonsultasiOutlineFTI,
-  );
-  const mimeType = "application/pdf";
-  const fileName = buildKartuFileName(
-    kartu.npm,
-    kartu.nama_mahasiswa,
-    "Kartu Konsultasi Outline",
-  );
-
-  const [ins] = await queryable.query(
-    `UPDATE kartu_konsultasi_outline
-     SET file_content = ?, file_name = ?, mime_type = ?, generated_by_user_id = ?, generated_at = CURRENT_TIMESTAMP
-     WHERE id = ?`,
-    [
-      Buffer.from(outputBuffer).toString("base64"),
-      fileName,
-      mimeType,
-      generatedByUserId,
-      kartu.id,
-    ],
-  );
-  void ins;
-
-  return {
-    id: kartu.id,
-    kartuId: kartu.id,
-    // fileType: "FINAL_DOCX",
-    fileType: "FINAL_PDF",
-    fileName,
-    mimeType,
-  };
 }
 
-async function autoSubmitSkPenelitian(conn, { outlineId, kartuId, kartu }) {
+// Kartu row for PDF generation only (includes signatures). A header signature is only shown once
+// that pembimbing has signed off their stage.
+async function getKartuForPdf(queryable, whereColumn, value) {
+  const [rows] = await queryable.query(
+    `SELECT ${KARTU_RESPONSE_COLUMNS},
+       CASE WHEN st1.current_status = 'ACCEPTED'
+         THEN sd1.dsnTtd ELSE NULL END AS pembimbing1_signature,
+       CASE WHEN st2.current_status = 'CONTINUE'
+         THEN sd2.dsnTtd ELSE NULL END AS pembimbing2_signature
+     ${KARTU_RESPONSE_JOINS}
+     LEFT JOIN konsultasi_outline_stage st1
+       ON st1.kartu_konsultasi_outline_id = k.id
+       AND st1.stage = 'PEMBIMBING_1'
+       AND st1.pembimbing_nidn = o.pembimbing1_nidn
+     LEFT JOIN konsultasi_outline_stage st2
+       ON st2.kartu_konsultasi_outline_id = k.id
+       AND st2.stage = 'PEMBIMBING_2'
+       AND st2.pembimbing_nidn = o.pembimbing2_nidn
+     LEFT JOIN widya_miko.m_dosen sd1 ON sd1.dsnId = o.pembimbing1_nidn
+     LEFT JOIN widya_miko.m_dosen sd2 ON sd2.dsnId = o.pembimbing2_nidn
+     WHERE ${whereColumn} = ?
+     LIMIT 1`,
+    [value],
+  );
+  return rows[0] ?? null;
+}
 
-  const [existingRows] = await conn.query(
+async function kartuReviewsFingerprint(queryable, kartuId) {
+  const [[row]] = await queryable.query(
+    `SELECT COUNT(*) AS total, COALESCE(MAX(r.id), 0) AS max_id
+     FROM konsultasi_outline_review r
+     JOIN konsultasi_outline_stage s ON s.id = r.konsultasi_outline_stage_id
+     WHERE s.kartu_konsultasi_outline_id = ?`,
+    [kartuId],
+  );
+  return `${row.total}:${row.max_id}`;
+}
+
+// What the SK auto-submit would do right now, without writing: null when it would go ahead, else
+// the reason it would skip. Shared by the pre-render and autoSubmitSkPenelitian.
+async function autoSubmitSkSkipReason(queryable, { outlineId, kartuId, kartuWillHaveFile }) {
+  const [existingRows] = await queryable.query(
     `SELECT id FROM pengajuan_sk_penelitian WHERE outline_id = ? LIMIT 1`,
     [outlineId],
   );
-  if (existingRows.length > 0) {
-    return { skippedReason: "already_exists" };
+  if (existingRows.length > 0) return { skippedReason: "already_exists" };
+
+  const { period, message } = await getSkSubmissionPeriod(queryable);
+  if (!period) return { skippedReason: "period_closed", message };
+
+  const [[files]] = await queryable.query(
+    `SELECT
+       (SELECT COUNT(*) FROM pengajuan_disposisi_pembimbing_file pf
+          JOIN pengajuan_disposisi_pembimbing pj ON pj.id = pf.pengajuan_disposisi_pembimbing_id
+          WHERE pj.outline_id = ? AND pf.file_type = 'PENGAJUAN_DISPOSISI_PEMBIMBING') AS formulir,
+       (SELECT COUNT(*) FROM pengajuan_disposisi_pembimbing_file pf
+          JOIN pengajuan_disposisi_pembimbing pj ON pj.id = pf.pengajuan_disposisi_pembimbing_id
+          WHERE pj.outline_id = ? AND pf.file_type = 'TRANSKRIP') AS transkrip,
+       (SELECT COUNT(*) FROM kartu_konsultasi_outline
+          WHERE id = ? AND file_content IS NOT NULL) AS kartu,
+       (SELECT COUNT(*) FROM konsultasi_outline_submission s
+          JOIN konsultasi_outline_stage st ON st.id = s.konsultasi_outline_stage_id
+          WHERE st.kartu_konsultasi_outline_id = ?) AS outline_file`,
+    [outlineId, outlineId, kartuId, kartuId],
+  );
+  const missingFiles = [];
+  if (!Number(files.formulir)) missingFiles.push("PENGAJUAN_DISPOSISI_PEMBIMBING");
+  if (!Number(files.transkrip)) missingFiles.push("TRANSKRIP_NILAI");
+  if (!kartuWillHaveFile && !Number(files.kartu)) missingFiles.push("KARTU_KONSULTASI_OUTLINE");
+  if (!Number(files.outline_file)) missingFiles.push("FILE_OUTLINE");
+  if (missingFiles.length > 0) return { skippedReason: "missing_files", missingFiles };
+
+  return { skippedReason: null, period };
+}
+
+// The final Pembimbing 1 acceptance prints the kartu (with the review being saved) and, when the SK
+// is auto-submitted, the Halaman Persetujuan. Both are rendered here, before the transaction, so
+// Chromium never runs while rows are locked: the review is dated `now` (the transaction writes the
+// same value), and the title is the one the review leaves behind (an approved proposal's). The
+// transaction compares the fingerprint and answers 409 if anything printed changed meanwhile.
+async function prepareFinalAcceptance(
+  queryable,
+  { stage, reviewerUserId, catatanKartu, titleDecision, now },
+) {
+  const [[sub]] = await queryable.query(
+    `SELECT MAX(submission_no) AS submission_no
+     FROM konsultasi_outline_submission WHERE konsultasi_outline_stage_id = ?`,
+    [stage.id],
+  );
+  if (sub?.submission_no == null) return null;
+
+  const [[outlineRow]] = await queryable.query(
+    `SELECT judul, pembimbing1_nidn FROM outline WHERE id = ? LIMIT 1`,
+    [stage.outline_id],
+  );
+  const [[pendingTitle]] = await queryable.query(
+    `SELECT id, judul_usulan FROM usulan_perubahan_judul
+     WHERE outline_id = ? AND status = 'WAITING_PEMBIMBING_1' LIMIT 1`,
+    [stage.outline_id],
+  );
+  const judulAfter =
+    pendingTitle && titleDecision === "APPROVE"
+      ? pendingTitle.judul_usulan
+      : outlineRow?.judul;
+
+  const reviewsFingerprint = await kartuReviewsFingerprint(queryable, stage.kartu_id);
+  const kartu = await getKartuForPdf(queryable, "k.id", stage.kartu_id);
+  if (!kartu) {
+    throw Object.assign(new Error("Kartu not found"), { statusCode: 404 });
+  }
+  const dosenSignature = async (nidn) => {
+    const [[row]] = await queryable.query(
+      `SELECT dsnTtd FROM widya_miko.m_dosen WHERE dsnId = ? LIMIT 1`,
+      [nidn],
+    );
+    return row?.dsnTtd ?? null;
+  };
+  const [[reviewer]] = await queryable.query(
+    `SELECT d.nama FROM users u LEFT JOIN dosen d ON d.nidn = u.nidn WHERE u.id = ? LIMIT 1`,
+    [reviewerUserId],
+  );
+  const logs = [
+    ...(await getKartuLogs(queryable, stage.kartu_id, { withSignatures: true })),
+    {
+      stage: stage.stage,
+      submission_no: sub.submission_no,
+      reviewer_nama: reviewer?.nama ?? null,
+      reviewer_signature: await dosenSignature(stage.pembimbing_nidn),
+      status: "ACCEPTED",
+      catatan_kartu: String(catatanKartu).trim(),
+      logged_at: now,
+    },
+  ];
+  const kartuFile = await renderFinalKartuPdf(
+    {
+      ...kartu,
+      judul_skripsi: judulAfter,
+      pembimbing1_signature: await dosenSignature(outlineRow?.pembimbing1_nidn),
+    },
+    logs,
+  );
+
+  const autoSk = await autoSubmitSkSkipReason(queryable, {
+    outlineId: stage.outline_id,
+    kartuId: stage.kartu_id,
+    kartuWillHaveFile: true,
+  });
+  const halamanFile =
+    autoSk.skippedReason === null
+      ? await generateHalamanPersetujuanFile(queryable, stage.outline_id, { judul: judulAfter })
+      : null;
+
+  return {
+    kartuFile,
+    halamanFile,
+    fingerprint: {
+      submissionNo: sub.submission_no,
+      reviews: reviewsFingerprint,
+      judul: outlineRow?.judul ?? null,
+      pendingTitleId: pendingTitle?.id ?? null,
+      pendingTitleJudul: pendingTitle?.judul_usulan ?? null,
+    },
+  };
+}
+
+// Blocking: the final kartu goes into the SK Penelitian as an auto-verified file, so it must not be
+// stored with a blank header signature or paraf.
+async function renderFinalKartuPdf(kartu, logs) {
+  assertSignatures([
+    {
+      role: "Pembimbing 1",
+      nama: kartu.pembimbing1_nama,
+      signatureImage: kartu.pembimbing1_signature,
+    },
+    {
+      role: "Pembimbing 2",
+      nama: kartu.pembimbing2_nama,
+      signatureImage: kartu.pembimbing2_signature,
+    },
+    ...logs.map((log, index) => ({
+      role: `Paraf ${index + 1} (${getStageLabel(log.stage)})`,
+      nama: log.reviewer_nama,
+      signatureImage: log.reviewer_signature,
+    })),
+  ]);
+
+  const outputBuffer = await generateKartuKonsultasiOutlineFTI(
+    buildKartuPdfData(kartu, logs),
+  );
+  return {
+    fileName: buildKartuFileName(
+      kartu.npm,
+      kartu.nama_mahasiswa,
+      "Kartu Konsultasi Outline",
+    ),
+    mimeType: "application/pdf",
+    base64: Buffer.from(outputBuffer).toString("base64"),
+  };
+}
+
+async function storeFinalKartu(conn, kartuId, kartuFile, generatedByUserId) {
+  await conn.query(
+    `UPDATE kartu_konsultasi_outline
+     SET file_content = ?, file_name = ?, mime_type = ?, generated_by_user_id = ?, generated_at = CURRENT_TIMESTAMP
+     WHERE id = ?`,
+    [kartuFile.base64, kartuFile.fileName, kartuFile.mimeType, generatedByUserId, kartuId],
+  );
+  return { kartuId, fileName: kartuFile.fileName, mimeType: kartuFile.mimeType };
+}
+
+// Outside a valid period the review still goes through; the student submits the SK from the SK
+// page once a period opens. `halamanFile` is the Halaman Persetujuan rendered before the
+// transaction (prepareFinalAcceptance); if the SK can go ahead now but none was rendered, the
+// situation changed meanwhile and the review is refused with 409 so it can be retried.
+async function autoSubmitSkPenelitian(conn, { outlineId, kartuId, halamanFile }) {
+  const skip = await autoSubmitSkSkipReason(conn, { outlineId, kartuId, kartuWillHaveFile: false });
+  if (skip.skippedReason !== null) {
+    const { period: _period, ...result } = skip;
+    return result;
+  }
+  const { period } = skip;
+  if (!halamanFile) {
+    throw Object.assign(
+      new Error("Data konsultasi berubah saat sedang diproses. Silakan muat ulang dan coba lagi."),
+      { statusCode: 409 },
+    );
   }
 
   const [transkripRows] = await conn.query(
@@ -351,138 +501,10 @@ async function autoSubmitSkPenelitian(conn, { outlineId, kartuId, kartu }) {
     [kartuId],
   );
 
-
-  const missingFiles = [];
-  if (formulirRows.length === 0)
-    missingFiles.push("PENGAJUAN_DISPOSISI_PEMBIMBING");
-  if (transkripRows.length === 0) missingFiles.push("TRANSKRIP_NILAI");
-  if (kartuFileRows.length === 0) missingFiles.push("KARTU_KONSULTASI_OUTLINE");
-  if (outlineRows.length === 0) missingFiles.push("FILE_OUTLINE");
-  if (missingFiles.length > 0) {
-    return { skippedReason: "missing_files", missingFiles };
-  }
-
-  // Lecturer signatures are sourced from SIMIKO's m_dosen.dsnTtd.
-  // Blocking: HALAMAN_PERSETUJUAN is auto-verified and required for SK VERIFY,
-  // so a missing signature must abort the outline review rather than leave the SK stuck
-  let halamanFile = null;
-  const [[mahasiswaRow]] = await conn.query(
-    `SELECT u.signature_image FROM users u
-     JOIN outline o ON o.npm = u.npm
-     WHERE o.id = ? LIMIT 1`,
-    [kartu.outline_id],
-  );
-  const [[p2Row]] = await conn.query(
-    `SELECT dsnTtd AS signature_image
-     FROM widya_miko.m_dosen
-     WHERE dsnId = ?
-     LIMIT 1`,
-    [kartu.pembimbing2_nidn],
-  );
-  const [[p1Row]] = await conn.query(
-    `SELECT dsnTtd AS signature_image
-     FROM widya_miko.m_dosen
-     WHERE dsnId = ?
-     LIMIT 1`,
-    [kartu.pembimbing1_nidn],
-  );
-  const [[kaprodiRow]] = await conn.query(
-    // Match the working pengajuan-disposisi lookup using the assigned staff ID.
-    `SELECT md.dsnTtd AS signature_image FROM program_studi ps
-     JOIN widya_miko.c_useradm cua ON cua.usrId = ps.kaprodi_staff_usr_id
-     JOIN widya_miko.m_dosen md ON md.dsnNama = cua.usrNama
-     WHERE ps.id = ? LIMIT 1`,
-    [kartu.program_studi_id],
-  );
-  const [[psRow]] = await conn.query(
-    `SELECT
-       ps.nama AS program_studi_nama,
-       COALESCE(staf.nama, d.nama) AS kaprodi_nama,
-       m.nama AS nama_mahasiswa,
-       o.judul AS judul_skripsi,
-       d1.nama AS pembimbing1_nama,
-       d2.nama AS pembimbing2_nama
-     FROM program_studi ps
-     LEFT JOIN staf ON staf.usr_id = ps.kaprodi_staff_usr_id
-     LEFT JOIN dosen d ON d.nidn = ps.kaprodi_nidn
-     JOIN outline o ON o.id = ?
-     JOIN mahasiswa m ON m.npm = o.npm
-     LEFT JOIN dosen d1 ON d1.nidn = ?
-     LEFT JOIN dosen d2 ON d2.nidn = ?
-     WHERE ps.id = ? LIMIT 1`,
-    [
-      kartu.outline_id,
-      kartu.pembimbing1_nidn,
-      kartu.pembimbing2_nidn,
-      kartu.program_studi_id,
-    ],
-  );
-
-  assertSignatures([
-    {
-      role: "Mahasiswa",
-      nama: psRow?.nama_mahasiswa,
-      signatureImage: mahasiswaRow?.signature_image,
-    },
-    {
-      role: "Pembimbing 2",
-      nama: psRow?.pembimbing2_nama,
-      signatureImage: p2Row?.signature_image,
-    },
-    {
-      role: "Pembimbing 1",
-      nama: psRow?.pembimbing1_nama,
-      signatureImage: p1Row?.signature_image,
-    },
-    {
-      role: "Kaprodi",
-      nama: psRow?.kaprodi_nama,
-      signatureImage: kaprodiRow?.signature_image,
-    },
-  ]);
-
-  const dataHalamanPersetujuanJudulDesainSkripsiFTI = {
-    mahasiswa: {
-      nama: psRow?.nama_mahasiswa ?? "",
-      npm: kartu.npm,
-      signatureBase64: mahasiswaRow?.signature_image ?? null,
-    },
-    pembimbing: {
-      pertama: {
-        nama: psRow?.pembimbing1_nama ?? "",
-        signatureBase64: p1Row?.signature_image ?? null,
-      },
-      kedua: {
-        nama: psRow?.pembimbing2_nama ?? "",
-        signatureBase64: p2Row?.signature_image ?? null,
-      },
-    },
-    ketuaProgramStudi: {
-      nama: psRow?.kaprodi_nama ?? "",
-      signatureBase64: kaprodiRow?.signature_image ?? null,
-    },
-    programStudi: psRow?.program_studi_nama ?? "",
-    judulSkripsi: psRow?.judul_skripsi ?? "",
-    tahun: String(new Date().getFullYear()),
-  };
-
-  const halamanBuffer = await generateHalamanPersetujuanJudulDesainSkripsiFTI(
-    dataHalamanPersetujuanJudulDesainSkripsiFTI,
-  );
-
-  halamanFile = {
-    mime: "application/pdf",
-    name: buildKartuFileName(
-      kartu.npm,
-      psRow?.nama_mahasiswa,
-      "Halaman Persetujuan Judul",
-    ),
-    content: Buffer.from(halamanBuffer).toString("base64"),
-  };
-
   const [ins] = await conn.query(
-    `INSERT INTO pengajuan_sk_penelitian (outline_id, status, submitted_at) VALUES (?, 'SUBMITTED', CURRENT_TIMESTAMP)`,
-    [outlineId],
+    `INSERT INTO pengajuan_sk_penelitian (outline_id, submission_period_id, status, submitted_at)
+     VALUES (?, ?, 'SUBMITTED', CURRENT_TIMESTAMP)`,
+    [outlineId, period.id],
   );
   const skId = ins.insertId;
 
@@ -497,7 +519,7 @@ async function autoSubmitSkPenelitian(conn, { outlineId, kartuId, kartu }) {
     {
       type: "TRANSKRIP_NILAI",
       name: transkripRows[0].file_name,
-      mime: null,
+      mime: mimeFromFileName(transkripRows[0].file_name),
       content: transkripRows[0].file_content,
       status: "SUBMITTED",
     },
@@ -511,14 +533,14 @@ async function autoSubmitSkPenelitian(conn, { outlineId, kartuId, kartu }) {
     {
       type: "FILE_OUTLINE",
       name: outlineRows[0].file_outline_name,
-      mime: null,
+      mime: mimeFromFileName(outlineRows[0].file_outline_name),
       content: outlineRows[0].file_outline,
       status: "VERIFIED",
     },
     {
       type: "HALAMAN_PERSETUJUAN",
-      name: halamanFile.name,
-      mime: halamanFile.mime,
+      name: halamanFile.fileName,
+      mime: halamanFile.mimeType,
       content: halamanFile.content,
       status: "VERIFIED",
     },
@@ -526,94 +548,29 @@ async function autoSubmitSkPenelitian(conn, { outlineId, kartuId, kartu }) {
   for (const f of files) {
     await conn.query(
       `INSERT INTO pengajuan_sk_penelitian_files (pengajuan_sk_penelitian_id, file_type, file_name, mime_type, file_content, source, status) VALUES (?, ?, ?, ?, ?, 'SYSTEM', ?)`,
-      [
-        skId,
-        f.type,
-        f.name,
-        f.mime ?? "application/octet-stream",
-        f.content,
-        f.status,
-      ],
+      [skId, f.type, f.name, f.mime, f.content, f.status],
     );
   }
 
   return { skippedReason: null, skId };
 }
 
-async function getAuthorizedKartuForDocument(queryable, req, outlineId) {
-  const [rows] = await queryable.query(
-    `SELECT
-       k.*,
-       o.pembimbing1_nidn  AS pembimbing1_nidn,
-       o.pembimbing2_nidn  AS pembimbing2_nidn,
-       o.program_studi_id  AS program_studi_id,
-       m.npm               AS npm,
-       m.nama              AS nama_mahasiswa,
-       ps.nama             AS program_studi_nama,
-       o.judul             AS judul_skripsi,
-       d1.nama             AS pembimbing1_nama,
-       d2.nama             AS pembimbing2_nama,
-       CASE WHEN st1.current_status = 'ACCEPTED'
-         THEN sd1.dsnTtd ELSE NULL END AS pembimbing1_signature,
-       CASE WHEN st2.current_status = 'CONTINUE'
-         THEN sd2.dsnTtd ELSE NULL END AS pembimbing2_signature
-     FROM kartu_konsultasi_outline k
-     JOIN outline o ON o.id = k.outline_id
-     JOIN mahasiswa m ON m.npm = o.npm
-     JOIN program_studi ps ON ps.id = o.program_studi_id
-     LEFT JOIN dosen d1 ON d1.nidn = o.pembimbing1_nidn
-     LEFT JOIN dosen d2 ON d2.nidn = o.pembimbing2_nidn
-     LEFT JOIN konsultasi_outline_stage st1
-       ON st1.kartu_konsultasi_outline_id = k.id
-       AND st1.stage = 'PEMBIMBING_1'
-       AND st1.pembimbing_nidn = o.pembimbing1_nidn
-     LEFT JOIN konsultasi_outline_stage st2
-       ON st2.kartu_konsultasi_outline_id = k.id
-       AND st2.stage = 'PEMBIMBING_2'
-       AND st2.pembimbing_nidn = o.pembimbing2_nidn
-     LEFT JOIN widya_miko.m_dosen sd1 ON sd1.dsnId = o.pembimbing1_nidn
-     LEFT JOIN widya_miko.m_dosen sd2 ON sd2.dsnId = o.pembimbing2_nidn
-     WHERE k.outline_id = ?
-     LIMIT 1`,
-    [outlineId],
-  );
-  const kartu = rows[0] ?? null;
-  if (!kartu) {
-    return { error: { status: 404, message: "Kartu not found" } };
-  }
-
-  if (req.user.userType === "STUDENT") {
-    const npm = await getStudentNpm(req.user.id);
-    if (!npm || npm !== kartu.npm) {
-      return { error: { status: 403, message: "Forbidden" } };
-    }
-    return { kartu };
-  }
-
-  if (hasRole(req, "KAPRODI")) {
-    return { kartu };
-  }
-
-  if (req.user.userType === "LECTURER") {
-    const nidn = await getLecturerNidn(req.user.id);
-    if (
-      !nidn ||
-      (nidn !== kartu.pembimbing1_nidn && nidn !== kartu.pembimbing2_nidn)
-    ) {
-      return { error: { status: 403, message: "Forbidden" } };
-    }
-    return { kartu, nidn };
-  }
-
-  return { error: { status: 403, message: "Forbidden" } };
+function kartuFileInfo(kartu) {
+  return Number(kartu.has_kartu_file)
+    ? {
+        file_name: kartu.file_name,
+        mime_type: kartu.mime_type,
+        generated_at: kartu.generated_at,
+      }
+    : null;
 }
 
-function rebuildNotice(handlerName) {
-  return (req, res) => {
-    return res.status(501).json({
-      ok: false,
-      message: `Outline consultation controller is being rebuilt. Handler not implemented yet: ${handlerName}`,
-    });
+function consultationAccessOf(row) {
+  return {
+    npm: row.npm,
+    pembimbing1Nidn: row.pembimbing1_nidn,
+    pembimbing2Nidn: row.pembimbing2_nidn,
+    programStudiId: row.program_studi_id,
   };
 }
 
@@ -630,6 +587,7 @@ exports.listMine = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
+    const currentOutlineId = await getCurrentOutlineId(npm);
     const [kartuRows] = await db.query(
       `SELECT
          k.id AS kartu_id,
@@ -640,35 +598,14 @@ exports.listMine = async (req, res, next) => {
          k.created_at
        FROM kartu_konsultasi_outline k
        JOIN outline o ON o.id = k.outline_id
-       WHERE o.npm = ?
+       WHERE o.npm = ? AND k.outline_id = ?
        ORDER BY k.created_at DESC`,
-      [npm],
+      [npm, currentOutlineId],
     );
 
+    // The kartu is created when Kaprodi approves the disposisi, so none yet means nothing to show.
     if (kartuRows.length === 0) {
-      // Check eligibility so the frontend can show an init button
-      const [eligRows] = await db.query(
-        `SELECT o.id AS outline_id, o.status AS outline_status,
-                pdp.status AS pengajuan_status
-         FROM outline o
-         LEFT JOIN pengajuan_disposisi_pembimbing pdp ON pdp.outline_id = o.id AND pdp.npm = o.npm
-         WHERE o.npm = ?
-         ORDER BY pdp.id DESC LIMIT 1`,
-        [npm],
-      );
-      const elig = eligRows[0] ?? null;
-      const canInit =
-        elig &&
-        elig.outline_status === "ACCEPTED" &&
-        elig.pengajuan_status === "APPROVED";
-      return res.json({
-        ok: true,
-        data: [],
-        meta: {
-          can_init: Boolean(canInit),
-          outline_id: canInit ? elig.outline_id : null,
-        },
-      });
+      return res.json({ ok: true, data: [] });
     }
 
     const kartuIds = kartuRows.map((r) => r.kartu_id);
@@ -750,7 +687,7 @@ exports.getMyDetail = async (req, res, next) => {
          s.konsultasi_outline_stage_id,
          st.stage,
          s.submission_no,
-         s.file_outline,
+         CASE WHEN s.file_outline IS NULL THEN 0 ELSE 1 END AS has_file_outline,
          s.file_outline_name,
          s.submitted_at
        FROM konsultasi_outline_submission s
@@ -836,6 +773,15 @@ exports.submitMyOutline = async (req, res, next) => {
         .status(400)
         .json({ ok: false, message: "fileOutlineName is required" });
     }
+    const uploadError = validateUpload(
+      fileOutline,
+      safeFileOutlineName,
+      UPLOAD_RULES.DOCUMENT,
+      "File outline",
+    );
+    if (uploadError) {
+      return res.status(400).json({ ok: false, message: uploadError });
+    }
     if (hasTitleProposal) {
       const judulError = validateJudulUsulan(judulUsulan);
       if (judulError) {
@@ -860,7 +806,7 @@ exports.submitMyOutline = async (req, res, next) => {
     txStarted = true;
 
     const [kartuRows] = await conn.query(
-      `SELECT k.*
+      `SELECT k.id, k.is_completed
        FROM kartu_konsultasi_outline k
        JOIN outline o ON o.id = k.outline_id
        WHERE k.outline_id = ? AND o.npm = ?
@@ -916,12 +862,18 @@ exports.submitMyOutline = async (req, res, next) => {
     }
     const activeStage = resolved.stageRow;
 
-    if (activeStage.current_status === "ACCEPTED") {
+    // A file can only be sent when the stage is waiting for one: not while the previous submission
+    // is still waiting for review, and not after the stage is accepted.
+    if (!SUBMITTABLE_STAGE_STATUSES.includes(activeStage.current_status)) {
       await conn.rollback();
       txStarted = false;
-      return res
-        .status(409)
-        .json({ ok: false, message: "Consultation already accepted" });
+      return res.status(409).json({
+        ok: false,
+        message:
+          activeStage.current_status === "SUBMITTED"
+            ? "File sebelumnya masih menunggu review dosen pembimbing"
+            : "Tahap ini tidak menerima pengajuan file",
+      });
     }
 
     let judulLama = null;
@@ -1147,15 +1099,10 @@ exports.getMyKartu = async (req, res, next) => {
 
     const logs = await getKartuLogs(db, kartu.id);
 
-    const file = kartu.file_content
-      ? {
-          file_name: kartu.file_name,
-          mime_type: kartu.mime_type,
-          generated_at: kartu.generated_at,
-        }
-      : null;
-
-    return res.json({ ok: true, data: { kartu, logs, file } });
+    return res.json({
+      ok: true,
+      data: { kartu, logs, file: kartuFileInfo(kartu) },
+    });
   } catch (err) {
     next(err);
   }
@@ -1188,30 +1135,65 @@ exports.getReviewFile = async (req, res, next) => {
         .json({ ok: false, message: "Review file not found" });
     }
 
-    let isAuthorized = false;
-    if (req.user.userType === "STUDENT") {
-      const npm = await getStudentNpm(req.user.id);
-      isAuthorized = Boolean(npm) && npm === file.npm;
-    } else if (req.user.userType === "LECTURER") {
-      const nidn = await getLecturerNidn(req.user.id);
-      isAuthorized =
-        Boolean(nidn) &&
-        (nidn === file.pembimbing1_nidn || nidn === file.pembimbing2_nidn);
-      if (!isAuthorized && hasRole(req, "KAPRODI")) {
-        const kaprodiProgramStudiIds = await getKaprodiProgramStudiIds(
-          await getStaffUsrId(req.user.id),
-        );
-        isAuthorized = kaprodiProgramStudiIds.includes(
-          Number(file.program_studi_id),
-        );
-      }
-    }
-
-    if (!isAuthorized) {
+    if (!(await canAccessOutlineConsultation(req, consultationAccessOf(file)))) {
       return res.status(403).json({ ok: false, message: "Forbidden" });
     }
 
-    return res.json({ ok: true, data: file });
+    return res.json({
+      ok: true,
+      data: {
+        file_name: file.file_name,
+        mime_type: file.mime_type ?? mimeFromFileName(file.file_name),
+        file_content: file.file_content,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.getSubmissionFile = async (req, res, next) => {
+  try {
+    const submissionId = Number(req.params.submissionId);
+    if (!Number.isFinite(submissionId) || submissionId <= 0) {
+      return res
+        .status(400)
+        .json({ ok: false, message: "Invalid submissionId" });
+    }
+
+    const [rows] = await db.query(
+      `SELECT
+         s.file_outline, s.file_outline_name,
+         o.npm, o.pembimbing1_nidn, o.pembimbing2_nidn, o.program_studi_id
+       FROM konsultasi_outline_submission s
+       INNER JOIN konsultasi_outline_stage st ON st.id = s.konsultasi_outline_stage_id
+       INNER JOIN kartu_konsultasi_outline k ON k.id = st.kartu_konsultasi_outline_id
+       JOIN outline o ON o.id = k.outline_id
+       WHERE s.id = ?
+       LIMIT 1`,
+      [submissionId],
+    );
+    const submission = rows[0] ?? null;
+    if (!submission || !submission.file_outline) {
+      return res
+        .status(404)
+        .json({ ok: false, message: "File pengajuan tidak ditemukan" });
+    }
+
+    if (
+      !(await canAccessOutlineConsultation(req, consultationAccessOf(submission)))
+    ) {
+      return res.status(403).json({ ok: false, message: "Forbidden" });
+    }
+
+    return res.json({
+      ok: true,
+      data: {
+        file_name: submission.file_outline_name,
+        mime_type: mimeFromFileName(submission.file_outline_name),
+        file_content: submission.file_outline,
+      },
+    });
   } catch (err) {
     next(err);
   }
@@ -1240,28 +1222,7 @@ exports.getMyFinalKartuFile = async (req, res, next) => {
         .json({ ok: false, message: "Consultation not found" });
     }
 
-    let isAuthorized = false;
-    if (req.user.userType === "STUDENT") {
-      const npm = await getStudentNpm(req.user.id);
-      isAuthorized = Boolean(npm) && npm === kartu.npm;
-    } else {
-      const nidn = await getLecturerNidn(req.user.id);
-      const isAssignedPembimbing =
-        Boolean(nidn) &&
-        (nidn === kartu.pembimbing1_nidn || nidn === kartu.pembimbing2_nidn);
-      if (isAssignedPembimbing) {
-        isAuthorized = true;
-      } else if (hasRole(req, "KAPRODI")) {
-        const kaprodiProgramStudiIds = await getKaprodiProgramStudiIds(
-          await getStaffUsrId(req.user.id),
-        );
-        isAuthorized = kaprodiProgramStudiIds.includes(
-          Number(kartu.program_studi_id),
-        );
-      }
-    }
-
-    if (!isAuthorized) {
+    if (!(await canAccessOutlineConsultation(req, consultationAccessOf(kartu)))) {
       return res.status(403).json({ ok: false, message: "Forbidden" });
     }
 
@@ -1275,7 +1236,7 @@ exports.getMyFinalKartuFile = async (req, res, next) => {
     res.setHeader("Content-Type", kartu.mime_type);
     res.setHeader(
       "Content-Disposition",
-      `attachment; filename="${kartu.file_name}"`,
+      attachmentDisposition(kartu.file_name),
     );
     res.setHeader("Content-Length", fileBuffer.length);
     return res.send(fileBuffer);
@@ -1284,262 +1245,34 @@ exports.getMyFinalKartuFile = async (req, res, next) => {
   }
 };
 
-exports.previewKartuDocx = async (req, res, next) => {
+exports.previewKartuPdf = async (req, res, next) => {
   try {
     const outlineId = Number(req.params.outlineId);
     if (!Number.isFinite(outlineId) || outlineId <= 0) {
       return res.status(400).json({ ok: false, message: "Invalid outlineId" });
     }
 
-    const { kartu, error } = await getAuthorizedKartuForDocument(
-      db,
-      req,
-      outlineId,
-    );
-    if (error) {
-      return res
-        .status(error.status)
-        .json({ ok: false, message: error.message });
+    const kartu = await getKartuForPdf(db, "k.outline_id", outlineId);
+    if (!kartu) {
+      return res.status(404).json({ ok: false, message: "Kartu not found" });
+    }
+    if (!(await canAccessOutlineConsultation(req, consultationAccessOf(kartu)))) {
+      return res.status(403).json({ ok: false, message: "Forbidden" });
     }
 
-    const logs = await getKartuLogs(db, kartu.id);
-
-    const dataKartuKonsultasiOutlineFTI = {
-      mahasiswa: {
-        nama: kartu.nama_mahasiswa,
-        nomorPokok: kartu.npm,
-        programStudi: kartu.program_studi_nama,
-        judulSkripsi: kartu.judul_skripsi,
-      },
-      pembimbing: {
-        pertama: {
-          nama: kartu.pembimbing1_nama,
-          signatureBase64: kartu.pembimbing1_signature,
-        },
-        kedua: {
-          nama: kartu.pembimbing2_nama,
-          signatureBase64: kartu.pembimbing2_signature,
-        },
-      },
-      // The PDF service renders this as an array of table-row objects.
-      // Keep the card to its 18 available consultation rows.
-      catatanKonsultasi: logs.slice(0, 18).map((log) => ({
-        tanggal: formatKartuDate(log.logged_at),
-        keterangan: `${getStageLabel(log.stage)} - ${getDecisionLabel(log.status)}: ${log.catatan_kartu ?? ""}`,
-        signatureBase64: log.reviewer_signature,
-      })),
-    };
-
+    const logs = await getKartuLogs(db, kartu.id, { withSignatures: true });
     const outputBuffer = await generateKartuKonsultasiOutlineFTI(
-      dataKartuKonsultasiOutlineFTI,
+      buildKartuPdfData(kartu, logs),
     );
 
     const fileName = buildKartuPreviewFileName(kartu.npm, kartu.nama_mahasiswa);
 
     res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+    res.setHeader("Content-Disposition", attachmentDisposition(fileName));
     res.setHeader("Content-Length", outputBuffer.length);
     return res.send(outputBuffer);
   } catch (err) {
     next(err);
-  }
-};
-
-exports.finalizeKartu = async (req, res, next) => {
-  const conn = await db.getConnection();
-  let txStarted = false;
-  try {
-    const actorNidn = await getLecturerNidn(req.user.id);
-    if (!actorNidn) {
-      return res
-        .status(403)
-        .json({ ok: false, message: "Only PEMBIMBING_1 can finalize" });
-    }
-
-    const outlineId = Number(req.params.outlineId);
-    if (!Number.isFinite(outlineId) || outlineId <= 0) {
-      return res.status(400).json({ ok: false, message: "Invalid outlineId" });
-    }
-
-    const outputType = req.body?.outputType ?? "FINAL_DOCX";
-    if (outputType !== "FINAL_DOCX") {
-      return res.status(400).json({
-        ok: false,
-        message: "Only FINAL_DOCX generation is supported right now",
-      });
-    }
-
-    await conn.beginTransaction();
-    txStarted = true;
-
-    const { kartu, error } = await getAuthorizedKartuForDocument(
-      conn,
-      req,
-      outlineId,
-    );
-    if (error) {
-      await conn.rollback();
-      txStarted = false;
-      return res
-        .status(error.status)
-        .json({ ok: false, message: error.message });
-    }
-
-    if (!kartu.is_completed) {
-      await conn.rollback();
-      txStarted = false;
-      return res.status(409).json({
-        ok: false,
-        message: "Consultation is not completed yet",
-      });
-    }
-
-    if (actorNidn !== kartu.pembimbing1_nidn) {
-      await conn.rollback();
-      txStarted = false;
-      return res.status(403).json({
-        ok: false,
-        message: "Only PEMBIMBING_1 can finalize this kartu",
-      });
-    }
-
-    const finalizedFile = await generateAndStoreFinalKartuDocx(conn, {
-      kartuId: kartu.id,
-      outlineId,
-      generatedByUserId: req.user.id,
-    });
-
-    await conn.commit();
-    txStarted = false;
-
-    return res.json({
-      ok: true,
-      message: "Final kartu konsultasi outline generated",
-      data: finalizedFile,
-    });
-  } catch (err) {
-    try {
-      if (txStarted) {
-        await conn.rollback();
-      }
-    } catch (_) {}
-    next(err);
-  } finally {
-    conn.release();
-  }
-};
-
-exports.getKartuFiles = rebuildNotice("getKartuFiles");
-
-exports.initFromApprovedPengajuan = async (req, res, next) => {
-  const outlineId = Number(req.params.outlineId);
-  if (!Number.isFinite(outlineId) || outlineId <= 0) {
-    return res.status(400).json({ ok: false, message: "Invalid outlineId" });
-  }
-
-  if (req.user.userType !== "STUDENT") {
-    return res.status(403).json({ ok: false, message: "Only students" });
-  }
-
-  const npm = await getStudentNpm(req.user.id);
-  if (!npm) {
-    return res
-      .status(400)
-      .json({ ok: false, message: "Mahasiswa tidak valid" });
-  }
-
-  const conn = await db.getConnection();
-  let txStarted = false;
-  try {
-    // Verify outline belongs to student and is ACCEPTED
-    const [outlineRows] = await conn.query(
-      `SELECT o.id, o.status, o.pembimbing1_nidn, o.pembimbing2_nidn
-       FROM outline o
-       WHERE o.id = ? AND o.npm = ?
-       LIMIT 1`,
-      [outlineId, npm],
-    );
-    if (outlineRows.length === 0) {
-      return res
-        .status(404)
-        .json({ ok: false, message: "Outline tidak ditemukan" });
-    }
-    const outline = outlineRows[0];
-    if (outline.status !== "ACCEPTED") {
-      return res.status(409).json({
-        ok: false,
-        message: "Outline belum disetujui oleh Kaprodi",
-      });
-    }
-
-    // Verify pengajuan_disposisi_pembimbing is APPROVED for this outline
-    const [pengajuanRows] = await conn.query(
-      `SELECT id, status, pembimbing2_ditetapkan_nidn
-       FROM pengajuan_disposisi_pembimbing
-       WHERE outline_id = ? AND npm = ?
-       ORDER BY id DESC LIMIT 1`,
-      [outlineId, npm],
-    );
-    if (pengajuanRows.length === 0) {
-      return res.status(409).json({
-        ok: false,
-        message: "Pengajuan disposisi pembimbing tidak ditemukan",
-      });
-    }
-    if (pengajuanRows[0].status !== "APPROVED") {
-      return res.status(409).json({
-        ok: false,
-        message: "Pengajuan disposisi pembimbing belum disetujui oleh Kaprodi",
-      });
-    }
-
-    const pembimbing2Nidn =
-      outline.pembimbing2_nidn ?? pengajuanRows[0].pembimbing2_ditetapkan_nidn;
-
-    // Guard: return existing if already initialized
-    const [existingKartu] = await conn.query(
-      `SELECT id FROM kartu_konsultasi_outline WHERE outline_id = ? LIMIT 1`,
-      [outlineId],
-    );
-    if (existingKartu.length > 0) {
-      return res.json({
-        ok: true,
-        data: { kartuId: existingKartu[0].id, already_exists: true },
-      });
-    }
-
-    await conn.beginTransaction();
-    txStarted = true;
-
-    const [insKartu] = await conn.query(
-      `INSERT INTO kartu_konsultasi_outline (outline_id, is_completed) VALUES (?, 0)`,
-      [outlineId],
-    );
-    await conn.query(
-      `INSERT INTO konsultasi_outline_stage (
-         kartu_konsultasi_outline_id,
-         stage,
-         pembimbing_nidn,
-         current_status,
-         current_submission_no,
-         started_at
-       ) VALUES (?, 'PEMBIMBING_2', ?, 'WAITING_SUBMISSION', 0, CURRENT_TIMESTAMP)`,
-      [insKartu.insertId, String(pembimbing2Nidn).trim()],
-    );
-
-    await conn.commit();
-    txStarted = false;
-
-    return res
-      .status(201)
-      .json({ ok: true, data: { kartuId: insKartu.insertId } });
-  } catch (err) {
-    try {
-      if (txStarted) await conn.rollback();
-    } catch (_) {}
-    next(err);
-  } finally {
-    conn.release();
   }
 };
 
@@ -1554,20 +1287,13 @@ exports.listAssignedToLecturer = async (req, res, next) => {
       return res.status(400).json({ ok: false, message: "Dosen tidak valid" });
     }
 
-    const { stage, status } = req.query || {};
-    const where = [
-      "s.pembimbing_nidn = ?",
-      "s.current_status IN ('SUBMITTED', 'IN_REVIEW')",
-    ];
+    const { stage } = req.query || {};
+    const where = ["s.pembimbing_nidn = ?", "s.current_status = 'SUBMITTED'"];
     const params = [nidn];
 
     if (stage === "PEMBIMBING_2" || stage === "PEMBIMBING_1") {
       where.push("s.stage = ?");
       params.push(stage);
-    }
-    if (["SUBMITTED", "IN_REVIEW"].includes(status)) {
-      where.push("s.current_status = ?");
-      params.push(status);
     }
 
     const [rows] = await db.query(
@@ -1578,7 +1304,9 @@ exports.listAssignedToLecturer = async (req, res, next) => {
          s.current_submission_no,
          s.started_at,
          s.finished_at,
-         latest_submission.latest_submitted_at,
+         (SELECT MAX(sub.submitted_at)
+            FROM konsultasi_outline_submission sub
+           WHERE sub.konsultasi_outline_stage_id = s.id) AS latest_submitted_at,
          k.id AS kartu_id,
          k.outline_id,
          m.nama AS nama_mahasiswa,
@@ -1587,14 +1315,6 @@ exports.listAssignedToLecturer = async (req, res, next) => {
          o.judul AS judul_skripsi,
          k.is_completed
        FROM konsultasi_outline_stage s
-       LEFT JOIN (
-         SELECT
-           konsultasi_outline_stage_id,
-           MAX(submitted_at) AS latest_submitted_at
-         FROM konsultasi_outline_submission
-         GROUP BY konsultasi_outline_stage_id
-       ) latest_submission
-         ON latest_submission.konsultasi_outline_stage_id = s.id
        INNER JOIN kartu_konsultasi_outline k ON k.id = s.kartu_konsultasi_outline_id
        JOIN outline o ON o.id = k.outline_id
        JOIN mahasiswa m ON m.npm = o.npm
@@ -1651,8 +1371,7 @@ exports.listMySupervisedConsultations = async (req, res, next) => {
     );
 
     if (kartuRows.length === 0) {
-      pagination.totalItems = 0;
-      return listResponse(res, { rows: [], pagination });
+      return res.json({ ok: true, data: [] });
     }
 
     const kartuIds = kartuRows.map((r) => r.kartu_id);
@@ -1717,31 +1436,7 @@ exports.listMySupervisedConsultations = async (req, res, next) => {
           stages,
         };
       })
-      .filter((row) => {
-        if (stage && stage !== "PEMBIMBING_2" && stage !== "PEMBIMBING_1") {
-          return true;
-        }
-        if (stage && row.active_stage !== stage) {
-          return false;
-        }
-        if (
-          status &&
-          ![
-            "WAITING_SUBMISSION",
-            "SUBMITTED",
-            "IN_REVIEW",
-            "NEED_REVISION",
-            "CONTINUE",
-            "ACCEPTED",
-          ].includes(status)
-        ) {
-          return true;
-        }
-        if (status && row.active_status !== status) {
-          return false;
-        }
-        return true;
-      });
+      .filter((row) => matchesActiveFilter(row, stage, status));
 
     return res.json({ ok: true, data: rows });
   } catch (err) {
@@ -1782,12 +1477,12 @@ exports.listForKaprodi = async (req, res, next) => {
     }
 
     if (tahunAkademik) {
-      where.push("osp.tahun_akademik = ?");
+      where.push("o.cohort_tahun_akademik = ?");
       params.push(String(tahunAkademik));
     }
 
     if (periodeAkademik) {
-      where.push("osp.periode_akademik = ?");
+      where.push("o.cohort_periode_akademik = ?");
       params.push(String(periodeAkademik));
     }
 
@@ -1809,15 +1504,14 @@ exports.listForKaprodi = async (req, res, next) => {
          k.created_at,
          k.updated_at,
          o.submission_period_id,
-         osp.tahun_akademik AS period_tahun_akademik,
-         osp.periode_akademik AS period_periode_akademik
+         o.cohort_tahun_akademik AS period_tahun_akademik,
+         o.cohort_periode_akademik AS period_periode_akademik
        FROM kartu_konsultasi_outline k
        JOIN outline o ON o.id = k.outline_id
        JOIN mahasiswa m ON m.npm = o.npm
        JOIN program_studi ps ON ps.id = o.program_studi_id
        LEFT JOIN dosen d1 ON d1.nidn = o.pembimbing1_nidn
        LEFT JOIN dosen d2 ON d2.nidn = o.pembimbing2_nidn
-       LEFT JOIN outline_submission_period osp ON osp.id = o.submission_period_id
        WHERE ${where.join(" AND ")}
        ORDER BY k.updated_at DESC`,
       params,
@@ -1868,31 +1562,7 @@ exports.listForKaprodi = async (req, res, next) => {
           stages,
         };
       })
-      .filter((row) => {
-        if (stage && stage !== "PEMBIMBING_2" && stage !== "PEMBIMBING_1") {
-          return true;
-        }
-        if (stage && row.active_stage !== stage) {
-          return false;
-        }
-        if (
-          status &&
-          ![
-            "WAITING_SUBMISSION",
-            "SUBMITTED",
-            "IN_REVIEW",
-            "NEED_REVISION",
-            "CONTINUE",
-            "ACCEPTED",
-          ].includes(status)
-        ) {
-          return true;
-        }
-        if (status && row.active_status !== status) {
-          return false;
-        }
-        return true;
-      });
+      .filter((row) => matchesActiveFilter(row, stage, status));
 
     pagination.totalItems = rows.length;
     const pageRows = pagination.enabled
@@ -1930,27 +1600,8 @@ exports.getDetailForKaprodi = async (req, res, next) => {
     }
 
     const [kartuRows] = await db.query(
-      `SELECT
-         k.*,
-         o.pembimbing1_nidn  AS pembimbing1_nidn,
-         o.pembimbing2_nidn  AS pembimbing2_nidn,
-         o.program_studi_id  AS program_studi_id,
-         m.nama              AS nama_mahasiswa,
-         m.npm               AS npm,
-         ps.nama             AS program_studi_nama,
-         o.judul             AS judul_skripsi,
-         d1.nama             AS pembimbing1_nama,
-         d2.nama             AS pembimbing2_nama,
-         sd1.dsnTtd AS pembimbing1_signature,
-         sd2.dsnTtd AS pembimbing2_signature
-       FROM kartu_konsultasi_outline k
-       JOIN outline o ON o.id = k.outline_id
-       JOIN mahasiswa m ON m.npm = o.npm
-       JOIN program_studi ps ON ps.id = o.program_studi_id
-       LEFT JOIN dosen d1 ON d1.nidn = o.pembimbing1_nidn
-       LEFT JOIN dosen d2 ON d2.nidn = o.pembimbing2_nidn
-       LEFT JOIN widya_miko.m_dosen sd1 ON sd1.dsnId = o.pembimbing1_nidn
-       LEFT JOIN widya_miko.m_dosen sd2 ON sd2.dsnId = o.pembimbing2_nidn
+      `SELECT ${KARTU_RESPONSE_COLUMNS}
+       ${KARTU_RESPONSE_JOINS}
        WHERE k.outline_id = ?
          AND o.program_studi_id IN (?)
        LIMIT 1`,
@@ -1985,7 +1636,7 @@ exports.getDetailForKaprodi = async (req, res, next) => {
          s.konsultasi_outline_stage_id,
          st.stage,
          s.submission_no,
-         s.file_outline,
+         CASE WHEN s.file_outline IS NULL THEN 0 ELSE 1 END AS has_file_outline,
          s.file_outline_name,
          s.submitted_by_user_id,
          s.submitted_at
@@ -2021,13 +1672,7 @@ exports.getDetailForKaprodi = async (req, res, next) => {
       [kartu.id],
     );
 
-    const file = kartu.file_content
-      ? {
-          file_name: kartu.file_name,
-          mime_type: kartu.mime_type,
-          generated_at: kartu.generated_at,
-        }
-      : null;
+    const file = kartuFileInfo(kartu);
 
     const resolved = resolveActiveStage(stages, Boolean(kartu.is_completed));
     const logs = await getKartuLogs(db, kartu.id);
@@ -2108,7 +1753,9 @@ exports.getLecturerStageDetail = async (req, res, next) => {
     }
 
     const [submissionRows] = await db.query(
-      `SELECT id, submission_no, file_outline, file_outline_name, submitted_by_user_id, submitted_at
+      `SELECT id, submission_no,
+              CASE WHEN file_outline IS NULL THEN 0 ELSE 1 END AS has_file_outline,
+              file_outline_name, submitted_by_user_id, submitted_at
        FROM konsultasi_outline_submission
        WHERE konsultasi_outline_stage_id = ?
        ORDER BY submission_no DESC`,
@@ -2196,7 +1843,7 @@ exports.getLecturerStageDetail = async (req, res, next) => {
 };
 
 exports.reviewStageByLecturer = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (req.user.userType !== "LECTURER") {
@@ -2213,7 +1860,6 @@ exports.reviewStageByLecturer = async (req, res, next) => {
       catatanKartu,
       reviewFile,
       reviewFileName,
-      reviewFileMimeType,
       titleDecision,
       titleCatatan,
       titleAlasanPenolakan,
@@ -2252,14 +1898,81 @@ exports.reviewStageByLecturer = async (req, res, next) => {
         message: "reviewFileName is required when reviewFile is provided",
       });
     }
+    if (hasReviewFile) {
+      const uploadError = validateUpload(
+        reviewFile,
+        safeReviewFileName,
+        UPLOAD_RULES.DOCUMENT,
+        "File review",
+      );
+      if (uploadError) {
+        return res.status(400).json({ ok: false, message: uploadError });
+      }
+    }
 
     const nidn = await getLecturerNidn(req.user.id);
     if (!nidn) {
       return res.status(400).json({ ok: false, message: "Dosen tidak valid" });
     }
 
+    // Read before the transaction, so these plain reads don't fix its snapshot: the kartu id (locked
+    // first inside, the same order as submitMyOutline, so a submit and a review can't deadlock), the
+    // reviewer's signature and, for the final acceptance, the PDFs (see prepareFinalAcceptance).
+    const [[preStage]] = await db.query(
+      `SELECT s.id, s.stage, s.current_status, s.pembimbing_nidn,
+              s.kartu_konsultasi_outline_id AS kartu_id, k.outline_id
+       FROM konsultasi_outline_stage s
+       JOIN kartu_konsultasi_outline k ON k.id = s.kartu_konsultasi_outline_id
+       WHERE s.id = ? AND s.pembimbing_nidn = ?
+       LIMIT 1`,
+      [stageId, nidn],
+    );
+    if (!preStage) {
+      return res.status(404).json({ ok: false, message: "Stage not found" });
+    }
+
+    const shouldRequireSignature =
+      (preStage.stage === "PEMBIMBING_2" && decisionStatus === "CONTINUE") ||
+      (preStage.stage === "PEMBIMBING_1" && decisionStatus === "ACCEPTED");
+    if (shouldRequireSignature) {
+      const [[sigRow]] = await db.query(
+        `SELECT dsnTtd AS signature_image
+         FROM widya_miko.m_dosen
+         WHERE dsnId = ?
+         LIMIT 1`,
+        [preStage.pembimbing_nidn],
+      );
+      if (!hasSignature(sigRow?.signature_image)) {
+        return res.status(400).json({
+          ok: false,
+          message:
+            "No saved signature found. Please upload your signature first.",
+        });
+      }
+    }
+
+    const isFinalAcceptance =
+      preStage.stage === "PEMBIMBING_1" && decisionStatus === "ACCEPTED";
+    const [[{ now }]] = await db.query(`SELECT NOW() AS now`);
+    const prepared =
+      isFinalAcceptance && canReviewStageStatus(preStage.current_status)
+        ? await prepareFinalAcceptance(db, {
+            stage: preStage,
+            reviewerUserId: req.user.id,
+            catatanKartu,
+            titleDecision,
+            now,
+          })
+        : null;
+
+    conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
+
+    await conn.query(
+      `SELECT id FROM kartu_konsultasi_outline WHERE id = ? FOR UPDATE`,
+      [preStage.kartu_id],
+    );
 
     const [stageRows] = await conn.query(
       `SELECT s.*, k.id AS kartu_id
@@ -2295,28 +2008,6 @@ exports.reviewStageByLecturer = async (req, res, next) => {
         ok: false,
         message: `Decision ${decisionStatus} is not allowed for ${stage.stage}`,
       });
-    }
-
-    const shouldRequireSignature =
-      (stage.stage === "PEMBIMBING_2" && decisionStatus === "CONTINUE") ||
-      (stage.stage === "PEMBIMBING_1" && decisionStatus === "ACCEPTED");
-    if (shouldRequireSignature) {
-      const [[sigRow]] = await conn.query(
-        `SELECT dsnTtd AS signature_image
-         FROM widya_miko.m_dosen
-         WHERE dsnId = ?
-         LIMIT 1`,
-        [stage.pembimbing_nidn],
-      );
-      if (!sigRow?.signature_image) {
-        await conn.rollback();
-        txStarted = false;
-        return res.status(400).json({
-          ok: false,
-          message:
-            "No saved signature found. Please upload your signature first.",
-        });
-      }
     }
 
     const [subRows] = await conn.query(
@@ -2390,6 +2081,30 @@ exports.reviewStageByLecturer = async (req, res, next) => {
       });
     }
 
+    if (isFinalAcceptance) {
+      const [[outlineNow]] = await conn.query(
+        `SELECT judul FROM outline WHERE id = ? LIMIT 1`,
+        [stageOutlineId],
+      );
+      const fp = prepared?.fingerprint;
+      const unchanged =
+        fp &&
+        fp.submissionNo === latestSubmission.submission_no &&
+        fp.reviews === (await kartuReviewsFingerprint(conn, stage.kartu_id)) &&
+        fp.judul === (outlineNow?.judul ?? null) &&
+        fp.pendingTitleId === (pendingTitle?.id ?? null) &&
+        fp.pendingTitleJudul === (pendingTitle?.judul_usulan ?? null);
+      if (!unchanged) {
+        await conn.rollback();
+        txStarted = false;
+        return res.status(409).json({
+          ok: false,
+          message:
+            "Data konsultasi berubah saat sedang diproses. Silakan muat ulang dan coba lagi.",
+        });
+      }
+    }
+
     let titleStatusAfter = null;
     if (pendingTitle) {
       const prefix =
@@ -2446,14 +2161,16 @@ exports.reviewStageByLecturer = async (req, res, next) => {
          submission_no,
          reviewer_user_id,
          decision_status,
-         catatan_kartu
-       ) VALUES (?, ?, ?, ?, ?)`,
+         catatan_kartu,
+         reviewed_at
+       ) VALUES (?, ?, ?, ?, ?, ?)`,
       [
         stageId,
         latestSubmission.submission_no,
         req.user.id,
         decisionStatus,
         String(catatanKartu).trim(),
+        now,
       ],
     );
 
@@ -2470,7 +2187,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
           reviewIns.insertId,
           String(reviewFile),
           safeReviewFileName,
-          reviewFileMimeType ?? null,
+          mimeFromFileName(safeReviewFileName),
           req.user.id,
         ],
       );
@@ -2483,10 +2200,10 @@ exports.reviewStageByLecturer = async (req, res, next) => {
       `UPDATE konsultasi_outline_stage
        SET
          current_status = ?,
-         finished_at = CASE WHEN ? = 1 THEN CURRENT_TIMESTAMP ELSE finished_at END,
+         finished_at = CASE WHEN ? = 1 THEN ? ELSE finished_at END,
          updated_at = CURRENT_TIMESTAMP
        WHERE id = ?`,
-      [stageStatusAfter, stageFinished ? 1 : 0, stageId],
+      [stageStatusAfter, stageFinished ? 1 : 0, now, stageId],
     );
 
     if (stage.stage === "PEMBIMBING_2" && decisionStatus === "CONTINUE") {
@@ -2539,32 +2256,33 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     const kartuInfo = kartuInfoRows[0];
 
     let autoFinalizedFile = null;
-    if (stage.stage === "PEMBIMBING_1" && decisionStatus === "ACCEPTED") {
+    if (isFinalAcceptance) {
       await conn.query(
         `UPDATE kartu_konsultasi_outline
          SET
            is_completed = 1,
-           completed_at = CURRENT_TIMESTAMP,
+           completed_at = ?,
            updated_at = CURRENT_TIMESTAMP
          WHERE id = ?`,
-        [stage.kartu_id],
+        [now, stage.kartu_id],
       );
 
-      autoFinalizedFile = await generateAndStoreFinalKartuDocx(conn, {
-        kartuId: stage.kartu_id,
-        outlineId: kartuInfo?.outline_id ?? null,
-        generatedByUserId: req.user.id,
-      });
+      autoFinalizedFile = await storeFinalKartu(
+        conn,
+        stage.kartu_id,
+        prepared.kartuFile,
+        req.user.id,
+      );
     }
 
     let autoSkResult = null;
-    if (stage.stage === "PEMBIMBING_1" && decisionStatus === "ACCEPTED") {
+    if (isFinalAcceptance) {
       const outlineId = kartuInfo?.outline_id ?? null;
       if (outlineId && kartuInfo) {
         autoSkResult = await autoSubmitSkPenelitian(conn, {
           outlineId,
           kartuId: stage.kartu_id,
-          kartu: kartuInfo,
+          halamanFile: prepared.halamanFile,
         });
       }
     }
@@ -2634,12 +2352,15 @@ exports.reviewStageByLecturer = async (req, res, next) => {
           "Outline Anda telah diterima oleh Pembimbing 1",
           "/student/outline-consultations",
         );
+        const skName = autoSkResult
+          ? await getSkPenulisanNameForOutline(conn, kartuInfo.outline_id)
+          : null;
         if (autoSkResult && autoSkResult.skippedReason === null) {
           await insertNotification(
             conn,
             studentUserId,
             "SK_PENELITIAN_AUTO_SUBMITTED",
-            "Pengajuan SK Penelitian Anda telah diajukan secara otomatis",
+            `Pengajuan ${skName} Anda telah diajukan secara otomatis`,
             "/student/sk-penelitian",
           );
           const [sekRows] = await conn.query(
@@ -2650,10 +2371,26 @@ exports.reviewStageByLecturer = async (req, res, next) => {
               conn,
               sek.id,
               "SK_SUBMITTED",
-              `Mahasiswa ${namaMahasiswaForNotif} mengajukan SK Penelitian`,
+              `Mahasiswa ${namaMahasiswaForNotif} mengajukan ${skName}`,
               "/sekretariat/sk-penelitian",
             );
           }
+        } else if (autoSkResult?.skippedReason === "period_closed") {
+          await insertNotification(
+            conn,
+            studentUserId,
+            "SK_PENELITIAN_WAITING_PERIOD",
+            `${autoSkResult.message} Ajukan ${skName} Anda dari halaman SK saat periode dibuka.`,
+            "/student/sk-penelitian",
+          );
+        } else if (autoSkResult?.skippedReason === "missing_files") {
+          await insertNotification(
+            conn,
+            studentUserId,
+            "SK_PENELITIAN_AUTO_SUBMIT_FAILED",
+            `Pengajuan ${skName} belum dapat diajukan otomatis karena ada dokumen yang belum tersedia. Silakan ajukan dari halaman SK.`,
+            "/student/sk-penelitian",
+          );
         }
       }
     }
@@ -2665,7 +2402,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
       ok: true,
       message:
         stage.stage === "PEMBIMBING_1" && decisionStatus === "ACCEPTED"
-          ? "Review saved and final DOCX generated"
+          ? "Review saved and final kartu generated"
           : "Review saved",
       data: {
         stageId,
@@ -2685,10 +2422,6 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    if (conn) conn.release();
   }
 };
-
-exports.testKartuKonsultasiOutlineDocx = rebuildNotice(
-  "testKartuKonsultasiOutlineDocx",
-);

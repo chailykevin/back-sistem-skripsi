@@ -1,3 +1,4 @@
+const { attachmentDisposition } = require("../utils/contentDisposition");
 const db = require("../db");
 const ExcelJS = require("exceljs");
 const { getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity");
@@ -7,6 +8,7 @@ const {
   resolveActiveKonsultasiSkripsiStage,
   resolveActiveRevisiStage,
 } = require("../utils/workflowStage");
+const { parseTermQuery, cohortOf, formatTerm } = require("../services/academicTerm.service");
 
 function formatDateTime(value) {
   if (!value) return "";
@@ -44,7 +46,7 @@ async function sendWorkbook(res, workbook, fileName) {
     "Content-Type",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   );
-  res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+  res.setHeader("Content-Disposition", attachmentDisposition(fileName));
   await workbook.xlsx.write(res);
   res.end();
 }
@@ -97,6 +99,21 @@ function buildPeriodFilter(req, tableAlias) {
   return { clauses, params };
 }
 
+// Outline-stage reports filter by the student's cohort (outline.cohort_*), the term they started in;
+// the later stages keep filtering by their own SK / sidang window and only show the cohort as a column.
+function buildCohortFilter(req, outlineAlias) {
+  const term = parseTermQuery(req.query);
+  if (!term) return { clauses: [], params: [] };
+  return {
+    clauses: [`${outlineAlias}.cohort_tahun_akademik = ?`, `${outlineAlias}.cohort_periode_akademik = ?`],
+    params: [term.tahunAkademik, term.periodeAkademik],
+  };
+}
+
+function semesterMulai(row) {
+  return formatTerm(cohortOf(row));
+}
+
 async function getProgramStudiLabel(programStudiIds) {
   const placeholders = programStudiIds.map(() => "?").join(",");
   const [rows] = await db.query(
@@ -125,6 +142,26 @@ const STAGE_LABELS = {
   PENGUJI_1: "Penguji 1",
 };
 
+const SEMINAR = "SEMINAR_BISNIS_DIGITAL";
+const JENIS_LABELS = { SKRIPSI: "Skripsi", [SEMINAR]: "Seminar Proposal" };
+const HASIL_SIDANG_LABELS = {
+  LULUS: "Lulus",
+  TIDAK_LULUS: "Tidak Lulus",
+  GAGAL: "Gagal (Plagiat)",
+  JUDUL_DITERIMA: "Judul Diterima",
+  JUDUL_DITOLAK: "Judul Ditolak",
+};
+const LANJUTAN_STATUS_LABELS = {
+  WAITING_KAPRODI: "Menunggu Kaprodi",
+  WAITING_SEKRETARIAT: "Menunggu Sekretariat",
+  COMPLETED: "Selesai",
+};
+
+// A Seminar revisi's single penguji is stored as PENGUJI_1.
+function revisiStageLabel(role, jenis) {
+  return jenis === SEMINAR && role === "PENGUJI_1" ? "Penguji" : STAGE_LABELS[role];
+}
+
 const OUTLINE_STATUS_LABELS = {
   SUBMITTED: "Menunggu Balasan Kaprodi",
   NEED_REVISION: "Menunggu Revisi Mahasiswa",
@@ -141,7 +178,6 @@ const DISPOSISI_STATUS_LABELS = {
   SUBMITTED: "Menunggu Balasan Kaprodi",
   NEED_REVISION: "Menunggu Revisi Mahasiswa",
   APPROVED: "Diterima Kaprodi",
-  REJECTED: "Ditolak Kaprodi",
 };
 
 const DISPOSISI_WAITING_ON = {
@@ -153,7 +189,7 @@ function resolveWaitingOn(activeStatus) {
   if (activeStatus === "WAITING_SUBMISSION" || activeStatus === "NEED_REVISION") {
     return "Mahasiswa";
   }
-  if (activeStatus === "SUBMITTED" || activeStatus === "IN_REVIEW") {
+  if (activeStatus === "SUBMITTED") {
     return "Dosen Pembimbing";
   }
   return "";
@@ -177,7 +213,7 @@ exports.exportOutlineReport = async (req, res, next) => {
     const fileName = `Laporan Pengajuan Outline - ${programStudiLabel} - ${periodLabel}.xlsx`;
 
     const placeholders = programStudiIds.map(() => "?").join(",");
-    const { clauses: periodClauses, params: periodParams } = buildPeriodFilter(req, "osp");
+    const { clauses: periodClauses, params: periodParams } = buildCohortFilter(req, "o");
     const where = [`m.program_studi_id IN (${placeholders})`, ...periodClauses];
 
     const [rows] = await db.query(
@@ -190,13 +226,12 @@ exports.exportOutlineReport = async (req, res, next) => {
          o.pembimbing1_nidn,
          o.pembimbing2_nidn,
          m.nama AS nama_mahasiswa,
-         osp.tahun_akademik AS period_tahun_akademik,
-         osp.periode_akademik AS period_periode_akademik,
+         o.cohort_tahun_akademik,
+         o.cohort_periode_akademik,
          latest_sub.id AS latest_submission_id,
          review.reviewed_at AS decision_at
        FROM outline o
        INNER JOIN mahasiswa m ON m.npm = o.npm
-       LEFT JOIN outline_submission_period osp ON osp.id = o.submission_period_id
        LEFT JOIN (
          SELECT outline_id, MAX(submission_no) AS max_submission_no
          FROM outline_submissions
@@ -222,8 +257,7 @@ exports.exportOutlineReport = async (req, res, next) => {
       { header: "Nama Mahasiswa", key: "nama_mahasiswa", width: 28 },
       { header: "Judul", key: "judul", width: 40 },
       { header: "Status", key: "status", width: 16 },
-      { header: "Tahun Akademik", key: "tahun_akademik", width: 16 },
-      { header: "Periode Akademik", key: "periode_akademik", width: 16 },
+      { header: "Semester Mulai", key: "semester_mulai", width: 18 },
       { header: "Tanggal Diajukan", key: "tanggal_submit", width: 20 },
       { header: "Tanggal Keputusan", key: "tanggal_keputusan", width: 20 },
       { header: "Durasi", key: "durasi", width: 18 },
@@ -238,8 +272,7 @@ exports.exportOutlineReport = async (req, res, next) => {
         nama_mahasiswa: row.nama_mahasiswa ?? "",
         judul: row.judul,
         status: OUTLINE_STATUS_LABELS[row.status] ?? row.status,
-        tahun_akademik: row.period_tahun_akademik ?? "",
-        periode_akademik: row.period_periode_akademik ?? "",
+        semester_mulai: semesterMulai(row),
         tanggal_submit: formatDateTime(row.created_at),
         tanggal_keputusan: formatDateTime(row.decision_at),
         durasi: formatDurationHours(row.created_at, row.decision_at),
@@ -264,7 +297,7 @@ exports.exportDisposisiReport = async (req, res, next) => {
     const fileName = `Laporan Disposisi Pembimbing - ${programStudiLabel} - ${periodLabel}.xlsx`;
 
     const placeholders = programStudiIds.map(() => "?").join(",");
-    const { clauses: periodClauses, params: periodParams } = buildPeriodFilter(req, "osp");
+    const { clauses: periodClauses, params: periodParams } = buildCohortFilter(req, "o");
     const where = [`m.program_studi_id IN (${placeholders})`, ...periodClauses];
 
     const [rows] = await db.query(
@@ -280,12 +313,11 @@ exports.exportDisposisiReport = async (req, res, next) => {
          pj.pembimbing1_ditetapkan_nidn,
          pj.pembimbing2_ditetapkan_nidn,
          m.nama AS nama_mahasiswa,
-         osp.tahun_akademik AS period_tahun_akademik,
-         osp.periode_akademik AS period_periode_akademik
+         o.cohort_tahun_akademik,
+         o.cohort_periode_akademik
        FROM pengajuan_disposisi_pembimbing pj
        INNER JOIN mahasiswa m ON m.npm = pj.npm
        INNER JOIN outline o ON o.id = pj.outline_id
-       LEFT JOIN outline_submission_period osp ON osp.id = o.submission_period_id
        WHERE ${where.join(" AND ")}
        ORDER BY pj.submitted_at DESC`,
       [...programStudiIds, ...periodParams],
@@ -307,8 +339,7 @@ exports.exportDisposisiReport = async (req, res, next) => {
       { header: "NPM", key: "npm", width: 15 },
       { header: "Nama Mahasiswa", key: "nama_mahasiswa", width: 28 },
       { header: "Status", key: "status", width: 16 },
-      { header: "Tahun Akademik", key: "tahun_akademik", width: 16 },
-      { header: "Periode Akademik", key: "periode_akademik", width: 16 },
+      { header: "Semester Mulai", key: "semester_mulai", width: 18 },
       { header: "Tanggal Submit", key: "tanggal_submit", width: 20 },
       { header: "Tanggal Keputusan", key: "tanggal_keputusan", width: 20 },
       { header: "Durasi", key: "durasi", width: 18 },
@@ -325,8 +356,7 @@ exports.exportDisposisiReport = async (req, res, next) => {
         npm: row.npm,
         nama_mahasiswa: row.nama_mahasiswa ?? "",
         status: DISPOSISI_STATUS_LABELS[row.status] ?? row.status,
-        tahun_akademik: row.period_tahun_akademik ?? "",
-        periode_akademik: row.period_periode_akademik ?? "",
+        semester_mulai: semesterMulai(row),
         tanggal_submit: formatDateTime(row.submitted_at),
         tanggal_keputusan: formatDateTime(row.disposisi_at),
         durasi: formatDurationHours(row.submitted_at, row.disposisi_at),
@@ -354,7 +384,7 @@ exports.exportKonsultasiOutlineReport = async (req, res, next) => {
     const fileName = `Laporan Konsultasi Outline - ${programStudiLabel} - ${periodLabel}.xlsx`;
 
     const placeholders = programStudiIds.map(() => "?").join(",");
-    const { clauses: periodClauses, params: periodParams } = buildPeriodFilter(req, "osp");
+    const { clauses: periodClauses, params: periodParams } = buildCohortFilter(req, "o");
     const where = [`o.program_studi_id IN (${placeholders})`, ...periodClauses];
 
     const [rows] = await db.query(
@@ -367,12 +397,11 @@ exports.exportKonsultasiOutlineReport = async (req, res, next) => {
          o.pembimbing1_nidn,
          o.pembimbing2_nidn,
          m.nama AS nama_mahasiswa,
-         osp.tahun_akademik AS period_tahun_akademik,
-         osp.periode_akademik AS period_periode_akademik
+         o.cohort_tahun_akademik,
+         o.cohort_periode_akademik
        FROM kartu_konsultasi_outline k
        INNER JOIN outline o ON o.id = k.outline_id
        INNER JOIN mahasiswa m ON m.npm = o.npm
-       LEFT JOIN outline_submission_period osp ON osp.id = o.submission_period_id
        WHERE ${where.join(" AND ")}
        ORDER BY o.created_at DESC`,
       [...programStudiIds, ...periodParams],
@@ -405,8 +434,7 @@ exports.exportKonsultasiOutlineReport = async (req, res, next) => {
       { header: "NPM", key: "npm", width: 15 },
       { header: "Nama Mahasiswa", key: "nama_mahasiswa", width: 28 },
       { header: "Judul", key: "judul", width: 40 },
-      { header: "Tahun Akademik", key: "tahun_akademik", width: 16 },
-      { header: "Periode Akademik", key: "periode_akademik", width: 16 },
+      { header: "Semester Mulai", key: "semester_mulai", width: 18 },
       { header: "Pembimbing 1", key: "pembimbing1", width: 24 },
       { header: "Pembimbing 2", key: "pembimbing2", width: 24 },
       { header: "Tahap Aktif", key: "tahap_aktif", width: 16 },
@@ -429,8 +457,7 @@ exports.exportKonsultasiOutlineReport = async (req, res, next) => {
         npm: row.npm,
         nama_mahasiswa: row.nama_mahasiswa ?? "",
         judul: row.judul,
-        tahun_akademik: row.period_tahun_akademik ?? "",
-        periode_akademik: row.period_periode_akademik ?? "",
+        semester_mulai: semesterMulai(row),
         pembimbing1: dosenNames.get(row.pembimbing1_nidn) ?? "",
         pembimbing2: dosenNames.get(row.pembimbing2_nidn) ?? "",
         tahap_aktif: isCompleted ? "Selesai" : (STAGE_LABELS[activeStage] ?? ""),
@@ -472,12 +499,15 @@ exports.exportKonsultasiSkripsiReport = async (req, res, next) => {
          sk.pembimbing2_nidn,
          m.nama AS nama_mahasiswa,
          osp.tahun_akademik AS period_tahun_akademik,
-         osp.periode_akademik AS period_periode_akademik
+         osp.periode_akademik AS period_periode_akademik,
+         o.cohort_tahun_akademik,
+         o.cohort_periode_akademik
        FROM skripsi sk
        INNER JOIN mahasiswa m ON m.npm = sk.npm
-       LEFT JOIN kartu_konsultasi_skripsi k ON k.skripsi_id = sk.id
        LEFT JOIN outline o ON o.id = sk.outline_id
-       LEFT JOIN outline_submission_period osp ON osp.id = o.submission_period_id
+       LEFT JOIN kartu_konsultasi_skripsi k ON k.skripsi_id = sk.id
+       LEFT JOIN pengajuan_sk_penelitian psk ON psk.outline_id = sk.outline_id
+       LEFT JOIN outline_submission_period osp ON osp.id = psk.submission_period_id
        WHERE ${where.join(" AND ")}
        ORDER BY sk.created_at DESC`,
       [...programStudiIds, ...periodParams],
@@ -512,6 +542,7 @@ exports.exportKonsultasiSkripsiReport = async (req, res, next) => {
       { header: "Judul", key: "judul", width: 40 },
       { header: "Tahun Akademik", key: "tahun_akademik", width: 16 },
       { header: "Periode Akademik", key: "periode_akademik", width: 16 },
+      { header: "Semester Mulai", key: "semester_mulai", width: 18 },
       { header: "Pembimbing 1", key: "pembimbing1", width: 24 },
       { header: "Pembimbing 2", key: "pembimbing2", width: 24 },
       { header: "Bab Aktif", key: "bab_aktif", width: 14 },
@@ -541,6 +572,7 @@ exports.exportKonsultasiSkripsiReport = async (req, res, next) => {
         judul: row.judul,
         tahun_akademik: row.period_tahun_akademik ?? "",
         periode_akademik: row.period_periode_akademik ?? "",
+        semester_mulai: semesterMulai(row),
         pembimbing1: dosenNames.get(row.pembimbing1_nidn) ?? "",
         pembimbing2: dosenNames.get(row.pembimbing2_nidn) ?? "",
         bab_aktif: belumMulai ? "-" : (isCompleted ? "Selesai" : (isTransisi ? "Transisi" : (CHAPTER_LABELS[chapterGroup] ?? ""))),
@@ -569,7 +601,7 @@ exports.exportOverallProgressReport = async (req, res, next) => {
     const fileName = `Laporan Proses Skripsi Mahasiswa - ${programStudiLabel} - ${periodLabel}.xlsx`;
 
     const placeholders = programStudiIds.map(() => "?").join(",");
-    const { clauses: periodClauses, params: periodParams } = buildPeriodFilter(req, "osp");
+    const { clauses: periodClauses, params: periodParams } = buildCohortFilter(req, "o");
 
     const [mahasiswaRows] = await db.query(
       `SELECT npm, nama FROM mahasiswa WHERE program_studi_id IN (${placeholders})`,
@@ -577,23 +609,24 @@ exports.exportOverallProgressReport = async (req, res, next) => {
     );
 
     const [outlineRows] = await db.query(
-      `SELECT o.id, o.npm, o.judul, o.status, o.pembimbing1_nidn, o.pembimbing2_nidn, o.created_at, o.updated_at
+      `SELECT o.id, o.npm, o.judul, o.status, o.pembimbing1_nidn, o.pembimbing2_nidn, o.created_at, o.updated_at,
+              o.cohort_tahun_akademik, o.cohort_periode_akademik
        FROM outline o
-       LEFT JOIN outline_submission_period osp ON osp.id = o.submission_period_id
        WHERE o.program_studi_id IN (${placeholders}) ${periodClauses.map((c) => `AND ${c}`).join(" ")}
        ORDER BY o.npm, o.id DESC`,
       [...programStudiIds, ...periodParams],
     );
     const latestOutlineByNpm = latestByKey(outlineRows, "npm");
 
-    // Anchor on every student in the prodi, not just those with an outline —
-    // students who never submitted one still need to appear in the report
-    // as "Belum Memulai", even when a period filter is active.
-    const students = mahasiswaRows.map((m) => ({
-      npm: m.npm,
-      nama_mahasiswa: m.nama,
-      outline: latestOutlineByNpm.get(m.npm) ?? null,
-    }));
+    // Without a cohort filter: every student in the prodi, those without an outline as "Belum Memulai".
+    // With one: only the students who started in that cohort, since the others belong to another term.
+    const students = mahasiswaRows
+      .map((m) => ({
+        npm: m.npm,
+        nama_mahasiswa: m.nama,
+        outline: latestOutlineByNpm.get(m.npm) ?? null,
+      }))
+      .filter((s) => periodClauses.length === 0 || s.outline);
 
     if (students.length === 0) {
       const workbook = new ExcelJS.Workbook();
@@ -604,13 +637,12 @@ exports.exportOverallProgressReport = async (req, res, next) => {
 
     const latestOutlines = students.map((s) => s.outline).filter(Boolean);
     const outlineIds = latestOutlines.map((o) => o.id);
-    const npmsWithOutline = latestOutlines.map((o) => o.npm);
 
     const disposisiByOutlineId = new Map();
     const kartuOutlineByOutlineId = new Map();
     const outlineStagesByKartu = new Map();
     const skByOutlineId = new Map();
-    const latestSkripsiByNpm = new Map();
+    const skripsiByOutlineId = new Map();
 
     if (outlineIds.length > 0) {
       const [disposisiRows] = await db.query(
@@ -649,16 +681,16 @@ exports.exportOverallProgressReport = async (req, res, next) => {
       const [skripsiRows] = await db.query(
         `SELECT id, npm, outline_id, judul, status, pembimbing1_nidn, pembimbing2_nidn
          FROM skripsi
-         WHERE npm IN (?)
-         ORDER BY npm, id DESC`,
-        [npmsWithOutline],
+         WHERE outline_id IN (?)
+         ORDER BY outline_id, id DESC`,
+        [outlineIds],
       );
-      for (const [npm, row] of latestByKey(skripsiRows, "npm")) {
-        latestSkripsiByNpm.set(npm, row);
+      for (const [outlineId, row] of latestByKey(skripsiRows, "outline_id")) {
+        skripsiByOutlineId.set(outlineId, row);
       }
     }
 
-    const skripsiIds = [...latestSkripsiByNpm.values()].map((s) => s.id);
+    const skripsiIds = [...skripsiByOutlineId.values()].map((s) => s.id);
 
     const kartuSkripsiByskripsiId = new Map();
     const skripsiStagesByKartu = new Map();
@@ -668,6 +700,7 @@ exports.exportOverallProgressReport = async (req, res, next) => {
     const revisiBySidangId = new Map();
     const revisiStagesByRevisiId = new Map();
     const pengumpulanByskripsiId = new Map();
+    const lanjutanBySkripsiId = new Map();
 
     if (skripsiIds.length > 0) {
       const [kartuSkripsiRows] = await db.query(
@@ -692,7 +725,7 @@ exports.exportOverallProgressReport = async (req, res, next) => {
       }
 
       const [pengajuanSidangRows] = await db.query(
-        `SELECT id, skripsi_id, status, ujian_ke FROM pengajuan_sidang WHERE skripsi_id IN (?) ORDER BY skripsi_id, id DESC`,
+        `SELECT id, skripsi_id, jenis, status, ujian_ke FROM pengajuan_sidang WHERE skripsi_id IN (?) ORDER BY skripsi_id, id DESC`,
         [skripsiIds],
       );
       const latestPengajuanSidangBySkripsiId = latestByKey(pengajuanSidangRows, "skripsi_id");
@@ -710,7 +743,7 @@ exports.exportOverallProgressReport = async (req, res, next) => {
       }
 
       const [sidangRows] = await db.query(
-        `SELECT id, skripsi_id, status, hasil_sidang FROM sidang WHERE skripsi_id IN (?) ORDER BY skripsi_id, id DESC`,
+        `SELECT id, skripsi_id, jenis, status, hasil_sidang, pengajuan_sidang_id FROM sidang WHERE skripsi_id IN (?) ORDER BY skripsi_id, id DESC`,
         [skripsiIds],
       );
       const latestSidangBySkripsiId = latestByKey(sidangRows, "skripsi_id");
@@ -747,11 +780,17 @@ exports.exportOverallProgressReport = async (req, res, next) => {
         [skripsiIds],
       );
       for (const r of pengumpulanRows) pengumpulanByskripsiId.set(r.skripsi_id, r);
+
+      const [lanjutanRows] = await db.query(
+        `SELECT skripsi_id, status FROM pengajuan_sk_skripsi_lanjutan WHERE skripsi_id IN (?)`,
+        [skripsiIds],
+      );
+      for (const r of lanjutanRows) lanjutanBySkripsiId.set(r.skripsi_id, r);
     }
 
     const dosenNames = await getDosenNamesByNidn(
       latestOutlines.flatMap((o) => [o.pembimbing1_nidn, o.pembimbing2_nidn]).concat(
-        [...latestSkripsiByNpm.values()].flatMap((s) => [s.pembimbing1_nidn, s.pembimbing2_nidn]),
+        [...skripsiByOutlineId.values()].flatMap((s) => [s.pembimbing1_nidn, s.pembimbing2_nidn]),
       ),
     );
 
@@ -762,6 +801,7 @@ exports.exportOverallProgressReport = async (req, res, next) => {
       { header: "NPM", key: "npm", width: 15 },
       { header: "Nama Mahasiswa", key: "nama_mahasiswa", width: 28 },
       { header: "Judul", key: "judul", width: 40 },
+      { header: "Semester Mulai", key: "semester_mulai", width: 18 },
       { header: "Fase", key: "fase", width: 26 },
       { header: "Detail Tahap", key: "detail_tahap", width: 26 },
       { header: "Status", key: "status", width: 18 },
@@ -806,7 +846,7 @@ exports.exportOverallProgressReport = async (req, res, next) => {
         fase = "Belum Memulai";
         status = "";
       } else {
-        const skripsi = latestSkripsiByNpm.get(outline.npm) ?? null;
+        const skripsi = skripsiByOutlineId.get(outline.id) ?? null;
         const belongsToThisOutline = skripsi && skripsi.outline_id === outline.id;
 
         if (!belongsToThisOutline) {
@@ -816,14 +856,14 @@ exports.exportOverallProgressReport = async (req, res, next) => {
           const skPenelitian = skByOutlineId.get(outline.id) ?? null;
 
           if (skPenelitian) {
-            fase = "Pengajuan SK Penelitian";
+            fase = "Pengajuan SK Penulisan";
             status = skPenelitian.status;
           } else if (kartuOutline) {
             const stages = outlineStagesByKartu.get(kartuOutline.id) ?? [];
             const isCompleted = kartuOutline.is_completed === 1;
             const { activeStage, activeStatus, stageRow } = resolveActiveKonsultasiOutlineStage(stages, isCompleted);
             setKonsultasiFields("Konsultasi Outline", null, activeStage, activeStatus, stageRow, isCompleted);
-            if (isCompleted) status = "Menunggu Pengajuan SK Penelitian";
+            if (isCompleted) status = "Menunggu Pengajuan SK Penulisan";
           } else if (disposisi) {
             fase = "Pengajuan Disposisi Pembimbing";
             status = DISPOSISI_STATUS_LABELS[disposisi.status] ?? disposisi.status;
@@ -851,29 +891,58 @@ exports.exportOverallProgressReport = async (req, res, next) => {
             ? (pengajuanSidangKaprodiByPengajuanSidangId.get(pengajuanSidang.id) ?? null)
             : null;
           const kartuSkripsi = kartuSkripsiByskripsiId.get(skripsi.id) ?? null;
+          const isSeminarSidang = sidang?.jenis === SEMINAR;
+          const lanjutan = lanjutanBySkripsiId.get(skripsi.id) ?? null;
+          // The SK Skripsi request exists from the moment the Seminar revisi completes: the Seminar is
+          // history and the student continues with konsultasi (Bab 4) while the SK is processed.
+          const seminarFinished = isSeminarSidang && Boolean(lanjutan);
 
           if (skripsi.status === "GAGAL") {
-            fase = "Sidang";
-            detailTahap = "Gagal (Plagiat)";
-            status = "GAGAL";
+            fase = isSeminarSidang ? "Seminar Proposal" : "Sidang";
+            detailTahap = HASIL_SIDANG_LABELS[sidang?.hasil_sidang] ?? "Gagal (Plagiat)";
+            status = sidang?.hasil_sidang ?? "GAGAL";
           } else if (pengumpulan) {
             fase = pengumpulan.status === "COMPLETED" ? "Selesai" : "Pengumpulan Berkas Final";
             status = pengumpulan.status;
-          } else if (revisi) {
+          } else if (
+            lanjutan &&
+            lanjutan.status !== "COMPLETED" &&
+            pengajuanSidang?.jenis !== SEMINAR &&
+            pengajuanSidang?.status === "DRAFT"
+          ) {
+            // Bab 5 is done and the pending SK Skripsi is what blocks Pengajuan Sidang Skripsi.
+            fase = "SK Penulisan Skripsi";
+            status = LANJUTAN_STATUS_LABELS[lanjutan?.status] ?? LANJUTAN_STATUS_LABELS.WAITING_KAPRODI;
+          } else if (
+            pengajuanSidang &&
+            sidang &&
+            pengajuanSidang.jenis === sidang.jenis &&
+            sidang.pengajuan_sidang_id !== pengajuanSidang.id &&
+            !seminarFinished
+          ) {
+            // Re-exam: the newest pengajuan has no sidang yet, so the previous attempt's revisi is history.
+            fase = pengajuanSidang.jenis === SEMINAR ? "Pengajuan Seminar Proposal" : "Pengajuan Sidang";
+            status = pengajuanSidang.status;
+            if (pengajuanSidang.ujian_ke > 1) detailTahap = `Ujian Ke-${pengajuanSidang.ujian_ke}`;
+          } else if (revisi && revisi.is_completed === 1 && sidang.hasil_sidang === "LULUS" && !seminarFinished) {
+            // Revisi is done but Berkas Final not started (once started, the pengumpulan branch above wins).
+            fase = "Pengumpulan Berkas Final";
+            detailTahap = "Belum memulai pengumpulan berkas final";
+          } else if (revisi && !seminarFinished) {
             const stages = revisiStagesByRevisiId.get(revisi.id) ?? [];
             const isCompleted = revisi.is_completed === 1;
-            const { activeStage, activeStatus, stageRow } = resolveActiveRevisiStage(stages, isCompleted);
+            const { activeStage, activeStatus, stageRow } = resolveActiveRevisiStage(stages, isCompleted, sidang.jenis);
             const isTransisi = !isCompleted && !stageRow;
-            fase = isCompleted ? "Selesai" : "Revisi Pasca Sidang";
-            detailTahap = isCompleted ? "" : (isTransisi ? "Transisi" : (STAGE_LABELS[activeStage] ?? ""));
+            fase = isSeminarSidang ? "Revisi Pasca Seminar" : "Revisi Pasca Sidang";
+            detailTahap = isCompleted ? "Selesai" : (isTransisi ? "Transisi" : (revisiStageLabel(activeStage, sidang.jenis) ?? ""));
             status = isCompleted || isTransisi ? "" : (activeStatus ?? "");
             menunggu = isCompleted || isTransisi ? "" : resolveWaitingOn(activeStatus);
             durasi = stageRow ? formatDurationHours(stageRow.updated_at, now) : "-";
-          } else if (sidang) {
-            fase = "Sidang";
+          } else if (sidang && !seminarFinished) {
+            fase = isSeminarSidang ? "Seminar Proposal" : "Sidang";
             status = sidang.hasil_sidang ?? sidang.status;
-          } else if (pengajuanSidang) {
-            fase = "Pengajuan Sidang";
+          } else if (pengajuanSidang && !(pengajuanSidang.jenis === SEMINAR && seminarFinished)) {
+            fase = pengajuanSidang.jenis === SEMINAR ? "Pengajuan Seminar Proposal" : "Pengajuan Sidang";
             status = pengajuanSidang.status;
             if (pengajuanSidang.ujian_ke > 1) detailTahap = `Ujian Ke-${pengajuanSidang.ujian_ke}`;
           } else if (pengajuanSidangKaprodi) {
@@ -905,6 +974,7 @@ exports.exportOverallProgressReport = async (req, res, next) => {
         npm: student.npm,
         nama_mahasiswa: student.nama_mahasiswa ?? "",
         judul: judul ?? "",
+        semester_mulai: semesterMulai(outline),
         fase,
         detail_tahap: detailTahap,
         status,
@@ -952,17 +1022,22 @@ exports.exportPengajuanSidangKaprodiReport = async (req, res, next) => {
          s.pembimbing2_nidn,
          m.nama AS nama_mahasiswa,
          ps_sidang.ujian_ke,
+         ps_sidang.jenis,
          ssp.tahun_akademik AS period_tahun_akademik,
-         ssp.periode_akademik AS period_periode_akademik
+         ssp.periode_akademik AS period_periode_akademik,
+         o.cohort_tahun_akademik,
+         o.cohort_periode_akademik
        FROM (
+         -- Latest per skripsi and jenis, so an ex-Seminar student keeps their Seminar row.
          SELECT skripsi_id, MAX(id) AS latest_id
          FROM pengajuan_sidang
-         GROUP BY skripsi_id
+         GROUP BY skripsi_id, jenis
        ) latest
        INNER JOIN pengajuan_sidang ps_sidang ON ps_sidang.id = latest.latest_id
        INNER JOIN pengajuan_sidang_kaprodi psk ON psk.pengajuan_sidang_id = ps_sidang.id
        INNER JOIN skripsi s ON s.id = ps_sidang.skripsi_id
        INNER JOIN mahasiswa m ON m.npm = s.npm
+       LEFT JOIN outline o ON o.id = s.outline_id
        LEFT JOIN sidang_submission_period ssp ON ssp.id = ps_sidang.sidang_submission_period_id
        WHERE ${where.join(" AND ")}
        ORDER BY psk.submitted_at DESC`,
@@ -980,9 +1055,11 @@ exports.exportPengajuanSidangKaprodiReport = async (req, res, next) => {
       { header: "NPM", key: "npm", width: 15 },
       { header: "Nama Mahasiswa", key: "nama_mahasiswa", width: 28 },
       { header: "Judul", key: "judul", width: 40 },
+      { header: "Jenis", key: "jenis", width: 18 },
       { header: "Ujian Ke", key: "ujian_ke", width: 10 },
       { header: "Tahun Akademik", key: "tahun_akademik", width: 16 },
       { header: "Periode Akademik", key: "periode_akademik", width: 16 },
+      { header: "Semester Mulai", key: "semester_mulai", width: 18 },
       { header: "Pembimbing 1", key: "pembimbing1", width: 24 },
       { header: "Pembimbing 2", key: "pembimbing2", width: 24 },
       { header: "Status", key: "status", width: 18 },
@@ -1004,9 +1081,11 @@ exports.exportPengajuanSidangKaprodiReport = async (req, res, next) => {
         npm: row.npm,
         nama_mahasiswa: row.nama_mahasiswa ?? "",
         judul: row.judul,
+        jenis: JENIS_LABELS[row.jenis] ?? row.jenis,
         ujian_ke: row.ujian_ke,
         tahun_akademik: row.period_tahun_akademik ?? "",
         periode_akademik: row.period_periode_akademik ?? "",
+        semester_mulai: semesterMulai(row),
         pembimbing1: dosenNames.get(row.pembimbing1_nidn) ?? "",
         pembimbing2: dosenNames.get(row.pembimbing2_nidn) ?? "",
         status: row.status,
@@ -1048,6 +1127,7 @@ exports.exportSidangReport = async (req, res, next) => {
          sd.nomor_surat,
          sd.status,
          sd.hasil_sidang,
+         sd.jenis,
          sk.npm,
          sk.judul,
          sk.pembimbing1_nidn,
@@ -1063,15 +1143,19 @@ exports.exportSidangReport = async (req, res, next) => {
          shp.grade,
          shp.catatan_penguji,
          ssp.tahun_akademik AS period_tahun_akademik,
-         ssp.periode_akademik AS period_periode_akademik
+         ssp.periode_akademik AS period_periode_akademik,
+         o.cohort_tahun_akademik,
+         o.cohort_periode_akademik
        FROM (
+         -- Latest per skripsi and jenis, so an ex-Seminar student keeps their Seminar row.
          SELECT skripsi_id, MAX(id) AS latest_sidang_id
          FROM sidang
-         GROUP BY skripsi_id
+         GROUP BY skripsi_id, jenis
        ) latest
        INNER JOIN sidang sd ON sd.id = latest.latest_sidang_id
        INNER JOIN skripsi sk ON sk.id = sd.skripsi_id
        INNER JOIN mahasiswa m ON m.npm = sk.npm
+       LEFT JOIN outline o ON o.id = sk.outline_id
        LEFT JOIN pengajuan_sidang ps ON ps.id = sd.pengajuan_sidang_id
        LEFT JOIN pengajuan_sidang_kaprodi psk ON psk.pengajuan_sidang_id = sd.pengajuan_sidang_id
        LEFT JOIN sidang_hasil_penilaian shp ON shp.sidang_id = sd.id
@@ -1092,9 +1176,11 @@ exports.exportSidangReport = async (req, res, next) => {
       { header: "NPM", key: "npm", width: 15 },
       { header: "Nama Mahasiswa", key: "nama_mahasiswa", width: 28 },
       { header: "Judul", key: "judul", width: 40 },
+      { header: "Jenis", key: "jenis", width: 18 },
       { header: "Ujian Ke", key: "ujian_ke", width: 10 },
       { header: "Tahun Akademik", key: "tahun_akademik", width: 16 },
       { header: "Periode Akademik", key: "periode_akademik", width: 16 },
+      { header: "Semester Mulai", key: "semester_mulai", width: 18 },
       { header: "Pembimbing 1", key: "pembimbing1", width: 24 },
       { header: "Pembimbing 2", key: "pembimbing2", width: 24 },
       { header: "Penguji 1", key: "penguji1", width: 24 },
@@ -1116,9 +1202,11 @@ exports.exportSidangReport = async (req, res, next) => {
         npm: row.npm,
         nama_mahasiswa: row.nama_mahasiswa ?? "",
         judul: row.judul,
+        jenis: JENIS_LABELS[row.jenis] ?? row.jenis,
         ujian_ke: row.ujian_ke,
         tahun_akademik: row.period_tahun_akademik ?? "",
         periode_akademik: row.period_periode_akademik ?? "",
+        semester_mulai: semesterMulai(row),
         pembimbing1: dosenNames.get(row.pembimbing1_nidn) ?? "",
         pembimbing2: dosenNames.get(row.pembimbing2_nidn) ?? "",
         penguji1: dosenNames.get(row.penguji1_nidn) ?? "",
@@ -1127,7 +1215,7 @@ exports.exportSidangReport = async (req, res, next) => {
         tanggal_sidang: formatDateTime(row.tanggal_sidang),
         waktu_sidang: row.waktu_sidang ?? "",
         tempat_sidang: row.tempat_sidang ?? "",
-        hasil_sidang: row.hasil_sidang ?? "",
+        hasil_sidang: HASIL_SIDANG_LABELS[row.hasil_sidang] ?? row.hasil_sidang ?? "",
         rata: row.rata ?? "",
         grade: row.grade ?? "",
         catatan_penguji: row.catatan_penguji ?? "",
@@ -1163,17 +1251,23 @@ exports.exportRevisiReport = async (req, res, next) => {
       `SELECT
          rps.id AS revisi_id,
          rps.is_completed,
+         s.jenis,
+         CONCAT(sk.id, '-', s.jenis) AS skripsi_jenis_key,
          sk.id AS skripsi_id,
          sk.npm,
-         sk.judul,
+         COALESCE(lanjutan.judul_seminar, sk.judul) AS judul,
          sk.pembimbing1_nidn,
          sk.pembimbing2_nidn,
          m.nama AS nama_mahasiswa,
          psk.penguji1_nidn,
-         psk.penguji2_nidn
+         psk.penguji2_nidn,
+         o.cohort_tahun_akademik,
+         o.cohort_periode_akademik
        FROM revisi_pasca_sidang rps
        INNER JOIN sidang s ON s.id = rps.sidang_id
        INNER JOIN skripsi sk ON sk.id = s.skripsi_id
+       LEFT JOIN outline o ON o.id = sk.outline_id
+       LEFT JOIN pengajuan_sk_skripsi_lanjutan lanjutan ON lanjutan.seminar_sidang_id = s.id
        INNER JOIN mahasiswa m ON m.npm = sk.npm
        LEFT JOIN pengajuan_sidang_kaprodi psk ON psk.pengajuan_sidang_id = s.pengajuan_sidang_id
        WHERE sk.program_studi_id IN (${placeholders})
@@ -1181,7 +1275,8 @@ exports.exportRevisiReport = async (req, res, next) => {
       programStudiIds,
     );
 
-    const rows = [...latestByKey(rawRows, "skripsi_id", "revisi_id").values()];
+    // Latest per skripsi and jenis, so an ex-Seminar student keeps their Seminar revisi row.
+    const rows = [...latestByKey(rawRows, "skripsi_jenis_key", "revisi_id").values()];
 
     const revisiIds = rows.map((r) => r.revisi_id);
     const stagesByRevisi = new Map();
@@ -1210,6 +1305,8 @@ exports.exportRevisiReport = async (req, res, next) => {
       { header: "NPM", key: "npm", width: 15 },
       { header: "Nama Mahasiswa", key: "nama_mahasiswa", width: 28 },
       { header: "Judul", key: "judul", width: 40 },
+      { header: "Jenis", key: "jenis", width: 18 },
+      { header: "Semester Mulai", key: "semester_mulai", width: 18 },
       { header: "Pembimbing 1", key: "pembimbing1", width: 24 },
       { header: "Pembimbing 2", key: "pembimbing2", width: 24 },
       { header: "Penguji 1", key: "penguji1", width: 24 },
@@ -1228,7 +1325,7 @@ exports.exportRevisiReport = async (req, res, next) => {
     for (const row of rows) {
       const stages = stagesByRevisi.get(row.revisi_id) ?? [];
       const isCompleted = row.is_completed === 1;
-      const { activeStage, activeStatus, stageRow } = resolveActiveRevisiStage(stages, isCompleted);
+      const { activeStage, activeStatus, stageRow } = resolveActiveRevisiStage(stages, isCompleted, row.jenis);
       const isTransisi = !isCompleted && !stageRow;
       const signerNidn = activeStage ? getNidnForRevisiRole(row, activeStage) : null;
 
@@ -1236,11 +1333,13 @@ exports.exportRevisiReport = async (req, res, next) => {
         npm: row.npm,
         nama_mahasiswa: row.nama_mahasiswa ?? "",
         judul: row.judul,
+        jenis: JENIS_LABELS[row.jenis] ?? row.jenis,
+        semester_mulai: semesterMulai(row),
         pembimbing1: dosenNames.get(row.pembimbing1_nidn) ?? "",
         pembimbing2: dosenNames.get(row.pembimbing2_nidn) ?? "",
         penguji1: dosenNames.get(row.penguji1_nidn) ?? "",
         penguji2: dosenNames.get(row.penguji2_nidn) ?? "",
-        tahap_aktif: isCompleted ? "Selesai" : (isTransisi ? "Transisi" : (STAGE_LABELS[activeStage] ?? "")),
+        tahap_aktif: isCompleted ? "Selesai" : (isTransisi ? "Transisi" : (revisiStageLabel(activeStage, row.jenis) ?? "")),
         signer_aktif: isCompleted || isTransisi ? "" : (dosenNames.get(signerNidn) ?? ""),
         status: isCompleted ? "Selesai" : (isTransisi ? "" : (activeStatus ?? "")),
         menunggu: isCompleted || isTransisi ? "" : resolveWaitingOn(activeStatus),
@@ -1281,12 +1380,15 @@ exports.exportBerkasFinalReport = async (req, res, next) => {
          sk.pembimbing2_nidn,
          m.nama AS nama_mahasiswa,
          psk.penguji1_nidn,
-         psk.penguji2_nidn
+         psk.penguji2_nidn,
+         o.cohort_tahun_akademik,
+         o.cohort_periode_akademik
        FROM pengumpulan_berkas_final pbf
        INNER JOIN skripsi sk ON sk.id = pbf.skripsi_id
+       LEFT JOIN outline o ON o.id = sk.outline_id
        INNER JOIN mahasiswa m ON m.npm = sk.npm
        LEFT JOIN sidang s ON s.skripsi_id = pbf.skripsi_id
-              AND s.id = (SELECT MAX(id) FROM sidang WHERE skripsi_id = pbf.skripsi_id)
+              AND s.id = (SELECT MAX(id) FROM sidang WHERE skripsi_id = pbf.skripsi_id AND jenis = 'SKRIPSI')
        LEFT JOIN pengajuan_sidang_kaprodi psk ON psk.pengajuan_sidang_id = s.pengajuan_sidang_id
        WHERE sk.program_studi_id IN (${placeholders})
        ORDER BY sk.npm`,
@@ -1320,6 +1422,7 @@ exports.exportBerkasFinalReport = async (req, res, next) => {
       { header: "NPM", key: "npm", width: 15 },
       { header: "Nama Mahasiswa", key: "nama_mahasiswa", width: 28 },
       { header: "Judul", key: "judul", width: 40 },
+      { header: "Semester Mulai", key: "semester_mulai", width: 18 },
       { header: "Pembimbing 1", key: "pembimbing1", width: 24 },
       { header: "Pembimbing 2", key: "pembimbing2", width: 24 },
       { header: "Penguji 1", key: "penguji1", width: 24 },
@@ -1343,6 +1446,7 @@ exports.exportBerkasFinalReport = async (req, res, next) => {
         npm: row.npm,
         nama_mahasiswa: row.nama_mahasiswa ?? "",
         judul: row.judul,
+        semester_mulai: semesterMulai(row),
         pembimbing1: dosenNames.get(row.pembimbing1_nidn) ?? "",
         pembimbing2: dosenNames.get(row.pembimbing2_nidn) ?? "",
         penguji1: dosenNames.get(row.penguji1_nidn) ?? "",

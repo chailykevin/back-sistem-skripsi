@@ -2,14 +2,32 @@
 const { insertNotification } = require("../utils/notify");
 const dosenBimbingProdiService = require("../services/dosenBimbingProdi.service");
 const path = require("path");
-const { getStudentNpm } = require("../utils/identity");
+const {
+  getStudentNpm,
+  getStaffUsrId,
+  getKaprodiProgramStudiIds,
+  getKaprodiUserIds,
+} = require("../utils/identity");
+const { getCurrentOutlineId } = require("../services/outline.service");
 const { assertSignatures } = require("../utils/signature");
 const { BULAN_ROMAWI } = require("../utils/dates");
 const { mimeFromFileName } = require("../utils/mime");
+const { UPLOAD_RULES, validateUpload } = require("../utils/upload");
+const {
+  DATA_AKADEMIK_SYARAT_COLUMNS,
+  isSeminarTahap,
+  isSeminarStudent,
+} = require("../services/topikSeminar.service");
+
+const SEMINAR_NO_PEMBIMBING_MESSAGE =
+  "Mahasiswa Seminar Bisnis Digital tidak mengajukan dosen pembimbing; Kaprodi yang menetapkannya.";
 
 // Next sequence is MAX of the existing numbers for this prodi/month/year rather than a
 // COUNT by submitted_at: resubmit resets submitted_at, and toggling perlu_surat_pengantar
 // off clears a number, both of which made COUNT-based sequences collide.
+// Must run inside the caller's transaction: the prodi row lock (held until commit) serializes
+// concurrent submissions, and the MAX is a locking read so it sees numbers committed while we
+// waited — the same pattern as skNumber.service.js.
 async function generateNomorSkSuratPengantar(conn, programStudiId) {
   const now = new Date();
   const year = now.getFullYear();
@@ -19,7 +37,8 @@ async function generateNomorSkSuratPengantar(conn, programStudiId) {
      FROM program_studi ps
      JOIN fakultas f ON f.id = ps.fakultas_id
      WHERE ps.id = ?
-     LIMIT 1`,
+     LIMIT 1
+     FOR UPDATE OF ps`,
     [programStudiId],
   );
   if (!programStudi?.ps_kode || !programStudi?.f_kode) {
@@ -34,40 +53,14 @@ async function generateNomorSkSuratPengantar(conn, programStudiId) {
     `SELECT COALESCE(MAX(CAST(SUBSTRING_INDEX(nomor_sk_surat_pengantar, '/', 1) AS UNSIGNED)), 0) AS maxSeq
      FROM pengajuan_disposisi_pembimbing
      WHERE program_studi_id = ?
-       AND nomor_sk_surat_pengantar LIKE ?`,
+       AND nomor_sk_surat_pengantar LIKE ?
+     FOR SHARE`,
     [programStudiId, `%${suffix}`],
   );
   return `${String(Number(maxSeq) + 1).padStart(3, "0")}${suffix}`;
 }
 
-const toBit = (v, fallback = 0) => (v === undefined ? fallback : v ? 1 : 0);
 
-function mapNewFileRowsToLegacyKeys(fileRows = [], fallback = {}) {
-  const mapped = {
-    file_pengajuan_disposisi_pembimbing: null,
-    file_pengajuan_disposisi_pembimbing_name: null,
-    file_transkrip: null,
-    file_transkrip_name: null,
-  };
-
-  const byType = {
-    PENGAJUAN_DISPOSISI_PEMBIMBING: [
-      "file_pengajuan_disposisi_pembimbing",
-      "file_pengajuan_disposisi_pembimbing_name",
-    ],
-    TRANSKRIP: ["file_transkrip", "file_transkrip_name"],
-  };
-
-  for (const row of fileRows) {
-    const keyPair = byType[row.file_type];
-    if (!keyPair) continue;
-    const [fileKey, fileNameKey] = keyPair;
-    mapped[fileKey] = row.file_content ?? mapped[fileKey];
-    mapped[fileNameKey] = row.file_name ?? mapped[fileNameKey];
-  }
-
-  return mapped;
-}
 
 async function upsertFileByType(
   conn,
@@ -90,21 +83,28 @@ async function upsertFileByType(
   );
 }
 
+// Adds has_file_* flags and file names, never the content: pages download a file on click through
+// GET /:id/files/:fileType, so a read doesn't ship every file as base64.
 async function hydratePengajuanDisposisiPembimbingReadData(baseRow) {
   if (!baseRow?.id) return baseRow;
 
   const [fileRows] = await db.query(
-    `SELECT file_type, file_content, file_name
+    `SELECT file_type, file_name
      FROM pengajuan_disposisi_pembimbing_file
-     WHERE pengajuan_disposisi_pembimbing_id = ?`,
+     WHERE pengajuan_disposisi_pembimbing_id = ? AND file_content IS NOT NULL`,
     [baseRow.id],
   );
-
-  const fileMapped = mapNewFileRowsToLegacyKeys(fileRows);
+  const byType = new Map(fileRows.map((row) => [row.file_type, row.file_name]));
 
   return {
     ...baseRow,
-    ...fileMapped,
+    has_file_pengajuan_disposisi_pembimbing: byType.has("PENGAJUAN_DISPOSISI_PEMBIMBING"),
+    file_pengajuan_disposisi_pembimbing_name: byType.get("PENGAJUAN_DISPOSISI_PEMBIMBING") ?? null,
+    has_file_transkrip: byType.has("TRANSKRIP"),
+    file_transkrip_name: byType.get("TRANSKRIP") ?? null,
+    has_file_ktm: byType.has("KTM"),
+    file_ktm_name: byType.get("KTM") ?? null,
+    is_seminar: isSeminarTahap(baseRow.tahap_tugas_akhir),
   };
 }
 
@@ -114,7 +114,7 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
   let txStarted = false;
   try {
     if (!req.user.hasRole("STUDENT")) {
-      return res.status(403).json({ ok: false, message: "Only students" });
+      return res.status(403).json({ ok: false, message: "Hanya mahasiswa yang dapat mengakses fitur ini" });
     }
 
     const npm = await getStudentNpm(req.user.id);
@@ -126,7 +126,7 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
 
     const outlineId = Number(req.body.outlineId);
     if (!Number.isFinite(outlineId) || outlineId <= 0) {
-      return res.status(400).json({ ok: false, message: "outlineId invalid" });
+      return res.status(400).json({ ok: false, message: "ID outline tidak valid" });
     }
 
     // Pastikan outline milik mahasiswa dan sudah ACCEPTED (sesuai workflow kamu)
@@ -140,7 +140,7 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
     if (orows.length === 0) {
       return res.status(400).json({
         ok: false,
-        message: "Outline not found or not ACCEPTED",
+        message: "Outline tidak ditemukan atau belum diterima Kaprodi",
       });
     }
 
@@ -162,8 +162,7 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
     if (existing.length > 0) {
       return res.status(409).json({
         ok: false,
-        message:
-          "Pengajuan disposisi pembimbing already exists for this outline",
+        message: "Pengajuan disposisi pembimbing untuk outline ini sudah ada",
         data: existing[0],
       });
     }
@@ -175,10 +174,42 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
       perluSuratPengantar,
       namaPerusahaan,
       alamatPerusahaan,
-      syaratTranskrip,
       fileTranskrip,
       fileTranskripName,
+      fileKtm,
+      fileKtmName,
     } = req.body || {};
+
+    const seminar = await isSeminarStudent(db, npm);
+    const transkripLabel = seminar ? "Data Perkembangan Akademik" : "File transkrip nilai";
+
+    // Required: SK Penelitian later pulls it as TRANSKRIP_NILAI and refuses to submit without it.
+    if (fileTranskrip == null || String(fileTranskrip).trim().length === 0) {
+      return res.status(400).json({
+        ok: false,
+        message: seminar
+          ? "Data Perkembangan Akademik wajib diunggah"
+          : "File transkrip nilai wajib diunggah",
+      });
+    }
+    const transkripError = validateUpload(
+      fileTranskrip,
+      fileTranskripName,
+      seminar ? UPLOAD_RULES.SCAN : UPLOAD_RULES.TRANSKRIP,
+      transkripLabel,
+    );
+    if (transkripError) {
+      return res.status(400).json({ ok: false, message: transkripError });
+    }
+    if (seminar) {
+      if (fileKtm == null || String(fileKtm).trim().length === 0) {
+        return res.status(400).json({ ok: false, message: "Fotocopy KTM wajib diunggah" });
+      }
+      const ktmError = validateUpload(fileKtm, fileKtmName, UPLOAD_RULES.SCAN, "Fotocopy KTM");
+      if (ktmError) {
+        return res.status(400).json({ ok: false, message: ktmError });
+      }
+    }
 
     const noHpVal = noHp != null ? String(noHp).trim() : "";
     if (!noHpVal || !/^08[0-9]{7,13}$/.test(noHpVal)) {
@@ -197,43 +228,49 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
         ? String(pembimbing2DiajukanNidn).trim()
         : "";
 
-    if (!pembimbing1Val || !pembimbing2Val) {
+    if (seminar) {
+      if (pembimbing1Val || pembimbing2Val) {
+        return res.status(400).json({ ok: false, message: SEMINAR_NO_PEMBIMBING_MESSAGE });
+      }
+    } else if (!pembimbing1Val || !pembimbing2Val) {
       return res.status(400).json({
         ok: false,
         message: "Dosen pembimbing 1 dan 2 wajib diisi",
       });
     }
 
-    if (pembimbing1Val === pembimbing2Val) {
-      return res.status(400).json({
-        ok: false,
-        message: "Pembimbing 1 and Pembimbing 2 cannot be the same",
-      });
-    }
+    if (!seminar) {
+      if (pembimbing1Val === pembimbing2Val) {
+        return res.status(400).json({
+          ok: false,
+          message: "Pembimbing 1 dan Pembimbing 2 tidak boleh dosen yang sama",
+        });
+      }
 
-    const [dosenRows] = await db.query(
-      `SELECT nidn FROM dosen WHERE nidn IN (?, ?)`,
-      [pembimbing1Val, pembimbing2Val],
-    );
-    const foundNidns = new Set(dosenRows.map((row) => row.nidn));
-    if (!foundNidns.has(pembimbing1Val) || !foundNidns.has(pembimbing2Val)) {
-      return res.status(400).json({
-        ok: false,
-        message: "Dosen pembimbing yang dipilih tidak valid",
-      });
-    }
+      const [dosenRows] = await db.query(
+        `SELECT nidn FROM dosen WHERE nidn IN (?, ?)`,
+        [pembimbing1Val, pembimbing2Val],
+      );
+      const foundNidns = new Set(dosenRows.map((row) => row.nidn));
+      if (!foundNidns.has(pembimbing1Val) || !foundNidns.has(pembimbing2Val)) {
+        return res.status(400).json({
+          ok: false,
+          message: "Dosen pembimbing yang dipilih tidak valid",
+        });
+      }
 
-    if (
-      !(await dosenBimbingProdiService.areEligible(programStudiId, [
-        pembimbing1Val,
-        pembimbing2Val,
-      ]))
-    ) {
-      return res.status(400).json({
-        ok: false,
-        message:
-          "Dosen pembimbing yang dipilih tidak tersedia untuk program studi Anda",
-      });
+      if (
+        !(await dosenBimbingProdiService.areEligible(programStudiId, [
+          pembimbing1Val,
+          pembimbing2Val,
+        ]))
+      ) {
+        return res.status(400).json({
+          ok: false,
+          message:
+            "Dosen pembimbing yang dipilih tidak tersedia untuk program studi Anda",
+        });
+      }
     }
 
     const namaPerusahaanVal =
@@ -241,7 +278,7 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
     if (perluSuratPengantar && !namaPerusahaanVal) {
       return res.status(400).json({
         ok: false,
-        message: "namaPerusahaan is required when perluSuratPengantar is true",
+        message: "Nama perusahaan wajib diisi jika memerlukan surat pengantar",
       });
     }
 
@@ -257,8 +294,7 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
     if (perluSuratPengantar && !alamatPerusahaanVal) {
       return res.status(400).json({
         ok: false,
-        message:
-          "alamatPerusahaan is required when perluSuratPengantar is true",
+        message: "Alamat perusahaan wajib diisi jika memerlukan surat pengantar",
       });
     }
 
@@ -291,13 +327,13 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
         npm,
         programStudiId,
         noHpVal,
-        pembimbing1Val,
-        pembimbing2Val,
+        pembimbing1Val || null,
+        pembimbing2Val || null,
         perluSuratPengantar ? 1 : 0,
         nomorSkSuratPengantar,
         namaPerusahaanVal || null,
         alamatPerusahaanVal || null,
-        toBit(syaratTranskrip, 0),
+        0,
       ],
     );
 
@@ -332,15 +368,22 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
       },
     ]);
 
-    if (fileTranskrip !== undefined && fileTranskrip !== null) {
+    await upsertFileByType(
+      conn,
+      pengajuanDisposisiPembimbingId,
+      "TRANSKRIP",
+      String(fileTranskrip),
+      fileTranskripName !== undefined && fileTranskripName !== null
+        ? String(fileTranskripName).trim()
+        : null,
+    );
+    if (seminar) {
       await upsertFileByType(
         conn,
         pengajuanDisposisiPembimbingId,
-        "TRANSKRIP",
-        String(fileTranskrip),
-        fileTranskripName !== undefined && fileTranskripName !== null
-          ? String(fileTranskripName).trim()
-          : null,
+        "KTM",
+        String(fileKtm),
+        fileKtmName != null ? String(fileKtmName).trim() : null,
       );
     }
 
@@ -350,21 +393,14 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
     );
     const namaMahasiswa = mahasiswaRows[0]?.nama ?? npm;
 
-    const [kaprodiUserRows] = await conn.query(
-      `SELECT u.id FROM users u
-       JOIN user_roles ur ON ur.user_id = u.id
-       JOIN roles r ON r.id = ur.role_id
-       JOIN program_studi ps ON COALESCE(ps.kaprodi_nidn, ps.kaprodi_staff_usr_id) = COALESCE(u.nidn, u.staff_usr_id)
-       WHERE r.code = 'KAPRODI' AND ur.program_studi_id = ?
-       LIMIT 1`,
-      [programStudiId],
-    );
-    if (kaprodiUserRows[0]?.id) {
+    for (const kaprodiUserId of await getKaprodiUserIds(conn, programStudiId)) {
       await insertNotification(
         conn,
-        kaprodiUserRows[0].id,
+        kaprodiUserId,
         "TITLE_SUBMITTED",
-        `Mahasiswa ${namaMahasiswa} mengajukan judul skripsi`,
+        seminar
+          ? `Mahasiswa ${namaMahasiswa} mengajukan topik judul`
+          : `Mahasiswa ${namaMahasiswa} mengajukan judul skripsi`,
         "/kaprodi/pengajuan-outline/pengajuan-disposisi-pembimbing",
       );
     }
@@ -374,7 +410,7 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
 
     return res.status(201).json({
       ok: true,
-      message: "Created",
+      message: "Pengajuan disposisi pembimbing berhasil diajukan",
       data: { id: pengajuanDisposisiPembimbingId },
     });
   } catch (err) {
@@ -383,6 +419,13 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
         await conn.rollback();
       }
     } catch (_) {}
+    // A double submit races past the existence check; uq_pengajuan_outline_npm stops the second.
+    if (err?.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({
+        ok: false,
+        message: "Pengajuan disposisi pembimbing untuk outline ini sudah ada",
+      });
+    }
     next(err);
   } finally {
     if (conn) {
@@ -394,7 +437,7 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
 exports.listMine = async (req, res, next) => {
   try {
     if (!req.user.hasRole("STUDENT")) {
-      return res.status(403).json({ ok: false, message: "Only students" });
+      return res.status(403).json({ ok: false, message: "Hanya mahasiswa yang dapat mengakses fitur ini" });
     }
 
     const npm = await getStudentNpm(req.user.id);
@@ -432,8 +475,7 @@ exports.getLatestMine = async (req, res, next) => {
     if (!req.user.hasRole("STUDENT")) {
       return res.status(403).json({
         ok: false,
-        message:
-          "Only students can access their latest pengajuan disposisi pembimbing",
+        message: "Hanya mahasiswa yang dapat melihat pengajuan disposisi pembimbing terbarunya",
       });
     }
 
@@ -444,12 +486,14 @@ exports.getLatestMine = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
+    const currentOutlineId = await getCurrentOutlineId(npm);
     const [rows] = await db.query(
       `SELECT
          pj.*,
          o.judul AS outline_judul,
          m.nama AS mahasiswa_nama,
          m.sks AS sks_diperoleh,
+         m.tahap_tugas_akhir,
          ps.id AS program_studi_id,
          ps.nama AS program_studi_nama,
          d1.nama AS pembimbing1_diajukan_nama,
@@ -464,17 +508,17 @@ exports.getLatestMine = async (req, res, next) => {
        LEFT JOIN dosen d2 ON d2.nidn = pj.pembimbing2_diajukan_nidn
        LEFT JOIN dosen d3 ON d3.nidn = pj.pembimbing1_ditetapkan_nidn
        LEFT JOIN dosen d4 ON d4.nidn = pj.pembimbing2_ditetapkan_nidn
-       WHERE pj.npm = ?
+       WHERE pj.npm = ? AND pj.outline_id = ?
        ORDER BY pj.updated_at DESC, pj.id DESC
        LIMIT 1`,
-      [npm],
+      [npm, currentOutlineId],
     );
 
     if (!rows || rows.length === 0) {
       return res.json({
         ok: true,
         data: null,
-        message: "Pengajuan disposisi pembimbing not found",
+        message: "Pengajuan disposisi pembimbing tidak ditemukan",
       });
     }
 
@@ -489,7 +533,7 @@ exports.getById = async (req, res, next) => {
   try {
     const id = Number(req.params.id);
     if (!Number.isFinite(id) || id <= 0) {
-      return res.status(400).json({ ok: false, message: "Invalid id" });
+      return res.status(400).json({ ok: false, message: "ID pengajuan tidak valid" });
     }
 
     // STUDENT: hanya boleh lihat miliknya
@@ -517,6 +561,11 @@ exports.getById = async (req, res, next) => {
           pj.perlu_surat_pengantar,
           pj.nama_perusahaan,
           pj.alamat_perusahaan,
+          pj.syarat_transkrip,
+          pj.syarat_ktm,
+          pj.syarat_sks_min,
+          pj.syarat_simulasi_bisnis,
+          pj.syarat_nilai_d,
           pj.status,
           pj.submitted_at,
           pj.pembimbing1_ditetapkan_nidn,
@@ -531,6 +580,7 @@ exports.getById = async (req, res, next) => {
 
           m.nama AS mahasiswa_nama,
           m.sks AS sks_diperoleh,
+          m.tahap_tugas_akhir,
           ps.id AS program_studi_id,
           ps.nama AS program_studi_nama,
           dkap.nama AS kaprodi_nama,
@@ -558,7 +608,7 @@ exports.getById = async (req, res, next) => {
       );
 
       if (rows.length === 0) {
-        return res.status(404).json({ ok: false, message: "Not found" });
+        return res.status(404).json({ ok: false, message: "Pengajuan disposisi pembimbing tidak ditemukan" });
       }
 
       const hydrated = await hydratePengajuanDisposisiPembimbingReadData(
@@ -567,17 +617,15 @@ exports.getById = async (req, res, next) => {
       return res.json({ ok: true, data: hydrated });
     }
 
-    // LECTURER (Kaprodi): hanya boleh pengajuan dari prodinya
-    if (req.user.hasRole("LECTURER", "KAPRODI")) {
-      const [urows] = await db.query(
-        `SELECT COALESCE(nidn, staff_usr_id) AS nidn FROM users WHERE id = ? AND is_active = 1 LIMIT 1`,
-        [req.user.id],
+    // Kaprodi: hanya boleh pengajuan dari prodinya
+    if (req.user.hasRole("KAPRODI")) {
+      const programStudiIds = await getKaprodiProgramStudiIds(
+        await getStaffUsrId(req.user.id),
       );
-      const nidn = urows[0]?.nidn;
-      if (!nidn) {
+      if (programStudiIds.length === 0) {
         return res
-          .status(400)
-          .json({ ok: false, message: "Dosen tidak valid" });
+          .status(403)
+          .json({ ok: false, message: "Anda tidak terdaftar sebagai Kaprodi" });
       }
 
       const [rows] = await db.query(
@@ -593,6 +641,10 @@ exports.getById = async (req, res, next) => {
           pj.nama_perusahaan,
           pj.alamat_perusahaan,
           pj.syarat_transkrip,
+          pj.syarat_ktm,
+          pj.syarat_sks_min,
+          pj.syarat_simulasi_bisnis,
+          pj.syarat_nilai_d,
           pj.status,
           pj.submitted_at,
           pj.pembimbing1_ditetapkan_nidn,
@@ -607,6 +659,7 @@ exports.getById = async (req, res, next) => {
 
           m.nama AS mahasiswa_nama,
           m.sks AS sks_diperoleh,
+          m.tahap_tugas_akhir,
           ps.id AS program_studi_id,
           ps.nama AS program_studi_nama,
           dkap.nama AS kaprodi_nama,
@@ -628,14 +681,14 @@ exports.getById = async (req, res, next) => {
         LEFT JOIN dosen d4 ON d4.nidn = pj.pembimbing2_ditetapkan_nidn
 
         WHERE pj.id = ?
-          AND COALESCE(ps.kaprodi_nidn, ps.kaprodi_staff_usr_id) = ?
+          AND ps.id IN (?)
         LIMIT 1
         `,
-        [id, nidn],
+        [id, programStudiIds],
       );
 
       if (rows.length === 0) {
-        return res.status(404).json({ ok: false, message: "Not found" });
+        return res.status(404).json({ ok: false, message: "Pengajuan disposisi pembimbing tidak ditemukan" });
       }
 
       const hydrated = await hydratePengajuanDisposisiPembimbingReadData(
@@ -644,13 +697,13 @@ exports.getById = async (req, res, next) => {
       return res.json({ ok: true, data: hydrated });
     }
 
-    return res.status(403).json({ ok: false, message: "Forbidden" });
+    return res.status(403).json({ ok: false, message: "Anda tidak memiliki akses" });
   } catch (err) {
     next(err);
   }
 };
 
-const DOWNLOADABLE_FILE_TYPES = new Set(["PENGAJUAN_DISPOSISI_PEMBIMBING", "TRANSKRIP"]);
+const DOWNLOADABLE_FILE_TYPES = new Set(["PENGAJUAN_DISPOSISI_PEMBIMBING", "TRANSKRIP", "KTM"]);
 
 // GET /:id/files/:fileType — one file instead of getById's every file, for download buttons.
 // Same visibility as getById: the student who owns it, or the Kaprodi of its prodi.
@@ -658,11 +711,11 @@ exports.getFile = async (req, res, next) => {
   try {
     const id = Number(req.params.id);
     if (!Number.isFinite(id) || id <= 0) {
-      return res.status(400).json({ ok: false, message: "Invalid id" });
+      return res.status(400).json({ ok: false, message: "ID pengajuan tidak valid" });
     }
     const fileType = String(req.params.fileType ?? "").toUpperCase();
     if (!DOWNLOADABLE_FILE_TYPES.has(fileType)) {
-      return res.status(400).json({ ok: false, message: "Invalid fileType" });
+      return res.status(400).json({ ok: false, message: "Jenis file tidak valid" });
     }
 
     let scopeSql;
@@ -673,18 +726,14 @@ exports.getFile = async (req, res, next) => {
         return res.status(400).json({ ok: false, message: "Mahasiswa tidak valid" });
       }
       scopeSql = "pj.npm = ?";
-    } else if (req.user.hasRole("LECTURER", "KAPRODI")) {
-      const [urows] = await db.query(
-        `SELECT COALESCE(nidn, staff_usr_id) AS nidn FROM users WHERE id = ? AND is_active = 1 LIMIT 1`,
-        [req.user.id],
-      );
-      scopeParam = urows[0]?.nidn;
-      if (!scopeParam) {
-        return res.status(400).json({ ok: false, message: "Dosen tidak valid" });
+    } else if (req.user.hasRole("KAPRODI")) {
+      scopeParam = await getKaprodiProgramStudiIds(await getStaffUsrId(req.user.id));
+      if (scopeParam.length === 0) {
+        return res.status(403).json({ ok: false, message: "Anda tidak terdaftar sebagai Kaprodi" });
       }
-      scopeSql = "COALESCE(ps.kaprodi_nidn, ps.kaprodi_staff_usr_id) = ?";
+      scopeSql = "ps.id IN (?)";
     } else {
-      return res.status(403).json({ ok: false, message: "Forbidden" });
+      return res.status(403).json({ ok: false, message: "Anda tidak memiliki akses" });
     }
 
     const [rows] = await db.query(
@@ -723,7 +772,7 @@ exports.resubmit = async (req, res, next) => {
     if (!req.user || !req.user.hasRole("STUDENT")) {
       return res.status(403).json({
         ok: false,
-        message: "Only students can resubmit pengajuan disposisi pembimbing",
+        message: "Hanya mahasiswa yang dapat mengajukan ulang disposisi pembimbing",
       });
     }
 
@@ -731,7 +780,7 @@ exports.resubmit = async (req, res, next) => {
     if (!Number.isFinite(id) || id <= 0) {
       return res.status(400).json({
         ok: false,
-        message: "Invalid pengajuan disposisi pembimbing id",
+        message: "ID pengajuan tidak valid",
       });
     }
 
@@ -742,9 +791,10 @@ exports.resubmit = async (req, res, next) => {
       perluSuratPengantar,
       namaPerusahaan,
       alamatPerusahaan,
-      syaratTranskrip,
       fileTranskrip,
       fileTranskripName,
+      fileKtm,
+      fileKtmName,
     } = req.body || {};
 
     const noHpVal =
@@ -784,6 +834,22 @@ exports.resubmit = async (req, res, next) => {
       fileTranskripName !== undefined && fileTranskripName !== null
         ? String(fileTranskripName).trim()
         : null;
+    const fileKtmVal =
+      fileKtm !== undefined && fileKtm !== null ? String(fileKtm) : null;
+    const fileKtmNameVal =
+      fileKtmName !== undefined && fileKtmName !== null
+        ? String(fileKtmName).trim()
+        : null;
+    const hasNewTranskrip = fileTranskripVal !== null && fileTranskripVal.length > 0;
+
+    const npm = await getStudentNpm(req.user.id);
+    if (!npm) {
+      return res
+        .status(400)
+        .json({ ok: false, message: "Mahasiswa tidak valid" });
+    }
+    const seminar = await isSeminarStudent(db, npm);
+    const hasNewKtm = seminar && fileKtmVal !== null && fileKtmVal.length > 0;
 
     const hasMeaningfulUpdate =
       (noHpVal !== null && noHpVal.length > 0) ||
@@ -792,26 +858,36 @@ exports.resubmit = async (req, res, next) => {
       perluSuratProvided ||
       (namaPerusahaanVal !== null && namaPerusahaanVal.length > 0) ||
       (alamatPerusahaanVal !== null && alamatPerusahaanVal.length > 0) ||
-      syaratTranskrip !== undefined ||
-      (fileTranskripVal !== null && fileTranskripVal.length > 0);
+      hasNewTranskrip ||
+      hasNewKtm;
 
     if (!hasMeaningfulUpdate) {
       return res.status(400).json({
         ok: false,
-        message: "At least one meaningful field must be provided",
+        message: "Tidak ada perubahan yang diajukan",
       });
     }
 
-    if (
-      pembimbing1Val &&
-      pembimbing2Val &&
-      pembimbing1Val.length > 0 &&
-      pembimbing1Val === pembimbing2Val
-    ) {
-      return res.status(400).json({
-        ok: false,
-        message: "Pembimbing 1 and Pembimbing 2 cannot be the same",
-      });
+    if (seminar && (pembimbing1Val || pembimbing2Val)) {
+      return res.status(400).json({ ok: false, message: SEMINAR_NO_PEMBIMBING_MESSAGE });
+    }
+
+    if (hasNewTranskrip) {
+      const transkripError = validateUpload(
+        fileTranskripVal,
+        fileTranskripNameVal,
+        seminar ? UPLOAD_RULES.SCAN : UPLOAD_RULES.TRANSKRIP,
+        seminar ? "Data Perkembangan Akademik" : "File transkrip nilai",
+      );
+      if (transkripError) {
+        return res.status(400).json({ ok: false, message: transkripError });
+      }
+    }
+    if (hasNewKtm) {
+      const ktmError = validateUpload(fileKtmVal, fileKtmNameVal, UPLOAD_RULES.SCAN, "Fotocopy KTM");
+      if (ktmError) {
+        return res.status(400).json({ ok: false, message: ktmError });
+      }
     }
 
     if (
@@ -821,7 +897,7 @@ exports.resubmit = async (req, res, next) => {
     ) {
       return res.status(400).json({
         ok: false,
-        message: "namaPerusahaan is required when perluSuratPengantar is true",
+        message: "Nama perusahaan wajib diisi jika memerlukan surat pengantar",
       });
     }
 
@@ -844,8 +920,7 @@ exports.resubmit = async (req, res, next) => {
     ) {
       return res.status(400).json({
         ok: false,
-        message:
-          "alamatPerusahaan is required when perluSuratPengantar is true",
+        message: "Alamat perusahaan wajib diisi jika memerlukan surat pengantar",
       });
     }
 
@@ -878,20 +953,14 @@ exports.resubmit = async (req, res, next) => {
       }
     }
 
-    const npm = await getStudentNpm(req.user.id);
-    if (!npm) {
-      return res
-        .status(400)
-        .json({ ok: false, message: "Mahasiswa tidak valid" });
-    }
-
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
     const [rows] = await conn.query(
       `SELECT id, status, program_studi_id, pembimbing1_diajukan_nidn, pembimbing2_diajukan_nidn,
-              syarat_transkrip, nomor_sk_surat_pengantar
+              syarat_transkrip, syarat_ktm, syarat_sks_min, syarat_simulasi_bisnis, syarat_nilai_d,
+              nomor_sk_surat_pengantar
        FROM pengajuan_disposisi_pembimbing
        WHERE id = ? AND npm = ?
        LIMIT 1
@@ -904,42 +973,68 @@ exports.resubmit = async (req, res, next) => {
       txStarted = false;
       return res.status(404).json({
         ok: false,
-        message: "Pengajuan disposisi pembimbing not found",
+        message: "Pengajuan disposisi pembimbing tidak ditemukan",
       });
     }
 
     const currentStatus = String(rows[0].status || "").toUpperCase();
-    if (!["REJECTED", "NEED_REVISION"].includes(currentStatus)) {
+    if (currentStatus !== "NEED_REVISION") {
       await conn.rollback();
       txStarted = false;
       return res.status(409).json({
         ok: false,
-        message:
-          "Pengajuan disposisi pembimbing status is not eligible for resubmit",
+        message: "Pengajuan hanya dapat diajukan ulang saat berstatus Perlu Revisi",
       });
     }
 
-    const effectivePembimbing1 =
-      pembimbing1Val && pembimbing1Val.length > 0
-        ? pembimbing1Val
-        : rows[0].pembimbing1_diajukan_nidn;
-    const effectivePembimbing2 =
-      pembimbing2Val && pembimbing2Val.length > 0
-        ? pembimbing2Val
-        : rows[0].pembimbing2_diajukan_nidn;
-    if (
-      !(await dosenBimbingProdiService.areEligible(rows[0].program_studi_id, [
-        effectivePembimbing1,
-        effectivePembimbing2,
-      ]))
-    ) {
-      await conn.rollback();
-      txStarted = false;
-      return res.status(400).json({
-        ok: false,
-        message:
-          "Dosen pembimbing yang dipilih tidak tersedia untuk program studi Anda",
-      });
+    if (seminar) {
+      // Kaprodi's unticked syarat say what to re-upload: KTM for its own tick, a newer Data
+      // Perkembangan Akademik for any of the four ticks judged from it.
+      const missing = [];
+      if (!rows[0].syarat_ktm && !hasNewKtm) missing.push("Fotocopy KTM");
+      if (DATA_AKADEMIK_SYARAT_COLUMNS.some((col) => !rows[0][col]) && !hasNewTranskrip) {
+        missing.push("Data Perkembangan Akademik");
+      }
+      if (missing.length) {
+        await conn.rollback();
+        txStarted = false;
+        return res.status(400).json({
+          ok: false,
+          message: `Unggah ulang dokumen berikut sesuai catatan Kaprodi: ${missing.join(", ")}`,
+        });
+      }
+    } else {
+      const effectivePembimbing1 =
+        pembimbing1Val && pembimbing1Val.length > 0
+          ? pembimbing1Val
+          : rows[0].pembimbing1_diajukan_nidn;
+      const effectivePembimbing2 =
+        pembimbing2Val && pembimbing2Val.length > 0
+          ? pembimbing2Val
+          : rows[0].pembimbing2_diajukan_nidn;
+      // Compared after the update, so changing only one of them can't make both the same dosen.
+      if (effectivePembimbing1 === effectivePembimbing2) {
+        await conn.rollback();
+        txStarted = false;
+        return res.status(400).json({
+          ok: false,
+          message: "Pembimbing 1 dan Pembimbing 2 tidak boleh dosen yang sama",
+        });
+      }
+      if (
+        !(await dosenBimbingProdiService.areEligible(rows[0].program_studi_id, [
+          effectivePembimbing1,
+          effectivePembimbing2,
+        ]))
+      ) {
+        await conn.rollback();
+        txStarted = false;
+        return res.status(400).json({
+          ok: false,
+          message:
+            "Dosen pembimbing yang dipilih tidak tersedia untuk program studi Anda",
+        });
+      }
     }
 
     const sets = [];
@@ -987,9 +1082,15 @@ exports.resubmit = async (req, res, next) => {
       sets.push("alamat_perusahaan = ?");
       params.push(alamatPerusahaanVal);
     }
-    const currentRow = rows[0];
-    sets.push("syarat_transkrip = ?");
-    params.push(toBit(syaratTranskrip, currentRow.syarat_transkrip ?? 0));
+    // Kaprodi's checklist: a new file needs a new check, otherwise their tick stays.
+    if (hasNewTranskrip) {
+      for (const col of seminar ? DATA_AKADEMIK_SYARAT_COLUMNS : ["syarat_transkrip"]) {
+        sets.push(`${col} = 0`);
+      }
+    }
+    if (hasNewKtm) {
+      sets.push("syarat_ktm = 0");
+    }
     sets.push("status = 'SUBMITTED'");
     sets.push("submitted_at = CURRENT_TIMESTAMP");
     sets.push("disposisi_at = NULL");
@@ -1045,6 +1146,9 @@ exports.resubmit = async (req, res, next) => {
           : null,
       );
     }
+    if (hasNewKtm) {
+      await upsertFileByType(conn, id, "KTM", fileKtmVal, fileKtmNameVal || null);
+    }
 
     const [resubMahasiswaRows] = await conn.query(
       `SELECT m.nama, m.program_studi_id FROM mahasiswa m WHERE m.npm = ? LIMIT 1`,
@@ -1053,21 +1157,14 @@ exports.resubmit = async (req, res, next) => {
     const resubNama = resubMahasiswaRows[0]?.nama ?? npm;
     const resubProgramStudiId = resubMahasiswaRows[0]?.program_studi_id ?? null;
     if (resubProgramStudiId) {
-      const [resubKaprodiRows] = await conn.query(
-        `SELECT u.id FROM users u
-         JOIN user_roles ur ON ur.user_id = u.id
-         JOIN roles r ON r.id = ur.role_id
-         JOIN program_studi ps ON COALESCE(ps.kaprodi_nidn, ps.kaprodi_staff_usr_id) = COALESCE(u.nidn, u.staff_usr_id)
-         WHERE r.code = 'KAPRODI' AND ur.program_studi_id = ?
-         LIMIT 1`,
-        [resubProgramStudiId],
-      );
-      if (resubKaprodiRows[0]?.id) {
+      for (const kaprodiUserId of await getKaprodiUserIds(conn, resubProgramStudiId)) {
         await insertNotification(
           conn,
-          resubKaprodiRows[0].id,
+          kaprodiUserId,
           "TITLE_RESUBMITTED",
-          `Mahasiswa ${resubNama} mengajukan ulang judul skripsi`,
+          seminar
+            ? `Mahasiswa ${resubNama} mengajukan ulang topik judul`
+            : `Mahasiswa ${resubNama} mengajukan ulang judul skripsi`,
           "/kaprodi/pengajuan-outline/pengajuan-disposisi-pembimbing",
         );
       }
@@ -1078,7 +1175,7 @@ exports.resubmit = async (req, res, next) => {
 
     return res.json({
       ok: true,
-      message: "Pengajuan disposisi pembimbing resubmitted",
+      message: "Pengajuan disposisi pembimbing berhasil diajukan ulang",
     });
   } catch (err) {
     try {

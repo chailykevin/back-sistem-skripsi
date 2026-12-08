@@ -8,6 +8,16 @@ const {
 const {
   attachSidangSystemFiles,
 } = require("../services/pengajuanSidangSystemFiles.service");
+const {
+  JENIS,
+  BISNIS_DIGITAL_PROGRAM_STUDI_KODE,
+  resolveJenis,
+  resolveReadJenis,
+  getLatestSidang,
+  countSidang,
+  getActivePengajuanSidang,
+  getEditablePengajuanSidang,
+} = require("../services/sidangScope.service");
 const dosenUjiSidangSkripsiProdiService = require("../services/dosenUjiSidangSkripsiProdi.service");
 const path = require("path");
 const {
@@ -21,17 +31,64 @@ const {
 } = require("../services/generatePernyataanKelengkapanDanNilaiMatkulFTI.js");
 const {
   generateUsulanPengujiFTI,
-  resolvePengujiChoice,
 } = require("../services/generateUsulanPengujiFTI.js");
 const {
   generatePernyataanPenyelesaianSkripsiFTI,
 } = require("../services/generatePernyataanPenyelesaianSkripsiFTI.js");
 const {
+  formatWaktuSidang,
   generateSuratUndanganSidangFTI,
 } = require("../services/generateSuratUndanganSidangFTI.js");
-const { getStudentNpm, getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity");
-const { assertSignatures } = require("../utils/signature");
-const { BULAN_ROMAWI, formatTanggal } = require("../utils/dates");
+const {
+  generatePermohonanSeminarProposalFTI,
+} = require("../services/generatePermohonanSeminarProposalFTI.js");
+const {
+  generateSuratUndanganSeminarProposalFTI,
+} = require("../services/generateSuratUndanganSeminarProposalFTI.js");
+const {
+  getStudentNpm,
+  getStaffUsrId,
+  getKaprodiProgramStudiIds,
+  getKaprodiUserIds,
+  isKaprodiOfProgramStudi,
+} = require("../utils/identity");
+const { assertSignatures, getStaffSignature } = require("../utils/signature");
+const { BULAN_ROMAWI, formatTanggal, toIsoDate } = require("../utils/dates");
+const { UPLOAD_RULES, validateUpload } = require("../utils/upload");
+const { mimeFromFileName } = require("../utils/mime");
+
+// "Seminar Proposal" or "Sidang Skripsi", for messages that name the pengajuan's kind.
+function kegiatanLabel(jenis) {
+  return jenis === JENIS.SEMINAR_BISNIS_DIGITAL ? "Seminar Proposal" : "Sidang Skripsi";
+}
+
+async function getStudentUserId(queryable, skripsiId) {
+  const [[row]] = await queryable.query(
+    `SELECT u.id FROM users u JOIN skripsi s ON s.npm = u.npm
+     WHERE s.id = ? AND u.is_active = 1 LIMIT 1`,
+    [skripsiId],
+  );
+  return row?.id ?? null;
+}
+
+async function getSekretariatUserIds(queryable) {
+  const [rows] = await queryable.query(
+    `SELECT DISTINCT u.id FROM users u
+     JOIN user_roles ur ON ur.user_id = u.id
+     JOIN roles r ON r.id = ur.role_id
+     WHERE r.code = 'SEKRETARIAT' AND u.is_active = 1`,
+  );
+  return rows.map((r) => r.id);
+}
+
+const TANGGAL_RE = /^\d{4}-\d{2}-\d{2}$/;
+const WAKTU_RE = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/;
+
+// A sidang date can't be scheduled before today (server local date).
+function isPastTanggal(value) {
+  const iso = typeof value === "string" && TANGGAL_RE.test(value) ? value : toIsoDate(value);
+  return iso < toIsoDate();
+}
 
 function validateIpk(ipk) {
   if (ipk === null || ipk === undefined || ipk === "") return null;
@@ -45,14 +102,23 @@ function validateIpk(ipk) {
 function validateTglLahir(raw) {
   const trimmed = String(raw ?? "").trim();
   if (!trimmed) return { error: null, value: null };
-  const date = new Date(trimmed);
-  if (Number.isNaN(date.getTime())) {
-    return { error: "Tanggal lahir tidak valid", value: null };
+  const date = new Date(`${trimmed}T00:00:00.000Z`);
+  if (
+    !/^\d{4}-\d{2}-\d{2}$/.test(trimmed) ||
+    Number.isNaN(date.getTime()) ||
+    date.toISOString().slice(0, 10) !== trimmed
+  ) {
+    return { error: "Tanggal lahir tidak valid (format YYYY-MM-DD)", value: null };
   }
   if (date.getTime() > Date.now()) {
     return { error: "Tanggal lahir tidak boleh di masa depan", value: null };
   }
   return { error: null, value: trimmed };
+}
+
+function textOrNull(v) {
+  if (v === null || v === undefined) return null;
+  return String(v).trim() || null;
 }
 
 function validatePengujiAssignment({
@@ -75,15 +141,94 @@ function validatePengujiAssignment({
   return null;
 }
 
+// Who sets the penguji and how many positions there are. Bisnis Digital students don't propose
+// penguji (no Lembar Usulan Penguji): Kaprodi assigns them at disposisi. A Seminar has one penguji.
+async function getPengujiRule(queryable, skripsiId, jenis) {
+  const [[row]] = await queryable.query(
+    `SELECT ps.kode
+     FROM skripsi s
+     JOIN program_studi ps ON ps.id = s.program_studi_id
+     WHERE s.id = ? LIMIT 1`,
+    [skripsiId],
+  );
+  return {
+    studentPicks: row?.kode !== BISNIS_DIGITAL_PROGRAM_STUDI_KODE,
+    hasPenguji2: jenis !== JENIS.SEMINAR_BISNIS_DIGITAL,
+  };
+}
+
+// The student's skripsi if it may start this pengajuan: a Seminar once Pembimbing 1 has accepted
+// Bab 3 (the skripsi stays IN_PROGRESS), a Skripsi once konsultasi is complete. Otherwise null.
+async function getSkripsiReadyForSidang(conn, skripsiId, npm, jenis) {
+  if (jenis === JENIS.SEMINAR_BISNIS_DIGITAL) {
+    const [[row]] = await conn.query(
+      `SELECT sk.id, sk.perlu_surat_pengantar
+       FROM skripsi sk
+       JOIN kartu_konsultasi_skripsi k ON k.skripsi_id = sk.id
+       JOIN konsultasi_skripsi_stage st
+         ON st.kartu_konsultasi_skripsi_id = k.id
+        AND st.chapter_group = 'BAB_3'
+        AND st.stage = 'PEMBIMBING_1'
+        AND st.current_status = 'ACCEPTED'
+       WHERE sk.id = ? AND sk.npm = ? AND sk.status = 'IN_PROGRESS'
+       LIMIT 1`,
+      [skripsiId, npm],
+    );
+    return row ?? null;
+  }
+  const [[row]] = await conn.query(
+    `SELECT id, perlu_surat_pengantar FROM skripsi WHERE id = ? AND npm = ? AND status = 'COMPLETED' LIMIT 1`,
+    [skripsiId, npm],
+  );
+  return row ?? null;
+}
+
+// A student who went through the Seminar may start Pengajuan Sidang Skripsi only once the SIMIKO sync
+// shows they registered Skripsi (BDPB802) and their SK Skripsi has been issued through the bridge
+// (Bab 4–5 may run before either). Returns the refusal message, or null when allowed.
+async function getSkripsiRegistrationBlock(queryable, skripsiId, jenis) {
+  if (jenis !== JENIS.SKRIPSI) return null;
+  const [[row]] = await queryable.query(
+    `SELECT s.jalur, m.tahap_tugas_akhir, l.status AS lanjutan_status
+     FROM skripsi s
+     JOIN mahasiswa m ON m.npm = s.npm
+     LEFT JOIN pengajuan_sk_skripsi_lanjutan l ON l.skripsi_id = s.id
+     WHERE s.id = ? LIMIT 1`,
+    [skripsiId],
+  );
+  if (row?.jalur !== JENIS.SEMINAR_BISNIS_DIGITAL) return null;
+  const notRegistered = row.tahap_tugas_akhir !== JENIS.SKRIPSI;
+  const skPending = row.lanjutan_status !== "COMPLETED";
+  if (notRegistered && skPending) {
+    return "Pengajuan Sidang Skripsi dibuka setelah Anda terdaftar mata kuliah Skripsi di KRS dan SK Penulisan Skripsi Anda diterbitkan.";
+  }
+  if (notRegistered) {
+    return "Pengajuan Sidang Skripsi dibuka setelah Anda terdaftar mata kuliah Skripsi di KRS.";
+  }
+  if (skPending) {
+    return "Pengajuan Sidang Skripsi dibuka setelah SK Penulisan Skripsi Anda diterbitkan oleh Sekretariat.";
+  }
+  return null;
+}
+
+exports.getSkripsiRegistrationBlock = getSkripsiRegistrationBlock;
+
+const PENGUJI_BY_KAPRODI_MESSAGE =
+  "Penguji ditentukan oleh Kaprodi saat disposisi";
+const SINGLE_PENGUJI_MESSAGE =
+  "Seminar Bisnis Digital hanya memiliki satu penguji";
+
 // Pass undefined/null for a position to skip checking it.
 async function getIneligiblePengujiMessage(
   conn,
   programStudiId,
+  jenis,
   { penguji1Nidn, penguji2Nidn },
 ) {
   const ineligible = await dosenUjiSidangSkripsiProdiService.findIneligible(
     conn,
     programStudiId,
+    jenis,
     [
       { nidn: penguji1Nidn, role: "PENGUJI_1" },
       { nidn: penguji2Nidn, role: "PENGUJI_2" },
@@ -100,8 +245,28 @@ async function getIneligiblePengujiMessage(
   return `Dosen penguji berikut tidak tersedia untuk posisi tersebut di program studi ini: ${names}`;
 }
 
-const MIME_DOCX =
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+// The Lembar Usulan Penguji lists the prodi's eligible examiners and highlights the picks by NIDN.
+// Callers check eligibility first (getIneligiblePengujiMessage), so both picks are on the lists.
+async function buildPilihanPenguji(
+  conn,
+  programStudiId,
+  jenis,
+  { penguji1Nidn, penguji2Nidn },
+) {
+  const roster = await dosenUjiSidangSkripsiProdiService.listUsulanRoster(
+    conn,
+    programStudiId,
+    jenis,
+  );
+  const nomor = (list, nidn) => list.findIndex((d) => d.nidn === nidn) + 1;
+  return {
+    utama: roster.utama.map((d) => d.nama),
+    kedua: roster.kedua.map((d) => d.nama),
+    utamaNomor: nomor(roster.utama, penguji1Nidn),
+    keduaNomor: nomor(roster.kedua, penguji2Nidn),
+  };
+}
+
 
 const ANGKA_TERBILANG = [
   "",
@@ -127,7 +292,6 @@ const VALID_KAPRODI_STATUSES = [
   "SUBMITTED",
   "NEED_REVISION",
   "VALID",
-  "REJECTED",
   "DISPOSISI_SENT",
   "COMPLETED",
 ];
@@ -176,7 +340,37 @@ const OPTIONAL_FILE_TYPES = [
   "FOTOCOPY_KONVERSI",
 ];
 
-// Required only when pengajuan_disposisi_pembimbing.perlu_surat_pengantar = 1
+// Server copy of the per-file limits on the student page (SidangSkripsiStudent.tsx); anything not
+// listed is a PDF/DOC/DOCX document of at most 10 MB.
+const UPLOAD_RULE_BY_FILE_TYPE = {
+  BERKAS_SKRIPSI: UPLOAD_RULES.SKRIPSI_CHAPTER,
+  JURNAL: UPLOAD_RULES.SKRIPSI_CHAPTER,
+  PAS_FOTO: UPLOAD_RULES.PHOTO,
+  REKAP_NILAI: UPLOAD_RULES.TRANSKRIP,
+  KTM: UPLOAD_RULES.SCAN,
+  BUKTI_PEMBAYARAN: UPLOAD_RULES.SCAN,
+  FOTOCOPY_KONVERSI: UPLOAD_RULES.SCAN,
+  BUKTI_HADIR_SIDANG: UPLOAD_RULES.SCAN,
+  SERTIFIKAT_POINT: UPLOAD_RULES.SCAN,
+};
+
+const FILE_LABELS = {
+  BERKAS_SKRIPSI: "Berkas Skripsi",
+  SURAT_SURVEI: "Surat Survei",
+  SURAT_KETERANGAN: "Surat Keterangan",
+  JURNAL: "Artikel Jurnal",
+  SURAT_PERNYATAAN_TIDAK_PLAGIAT: "Surat Pernyataan Tidak Plagiat",
+  PAS_FOTO: "Pas Foto",
+  KTM: "KTM",
+  BUKTI_PEMBAYARAN: "Bukti Pembayaran",
+  LEMBAR_KONSULTASI_JURNAL: "Lembar Konsultasi Jurnal",
+  REKAP_NILAI: "Rekap Nilai",
+  FOTOCOPY_KONVERSI: "Fotocopy Konversi Nilai",
+  BUKTI_HADIR_SIDANG: "Bukti Hadir Sidang",
+  KARTU_KONSULTASI_PA: "Kartu Konsultasi PA",
+  KARTU_PRAKTIKUM: "Kartu Praktikum",
+  SERTIFIKAT_POINT: "Sertifikat Point",
+};
 
 const REQUIRED_FILE_TYPES = ALL_FILE_TYPES.filter(
   (t) => !OPTIONAL_FILE_TYPES.includes(t),
@@ -200,6 +394,27 @@ const KAPRODI_REQUIRED_FILE_TYPES = KAPRODI_FILE_TYPES.filter(
     !SYSTEM_FILE_TYPES.includes(t) && !KAPRODI_OPTIONAL_FILE_TYPES.includes(t),
 );
 
+// A Seminar Bisnis Digital has its own, shorter list: Kaprodi checks the proposal (stored as
+// BERKAS_SKRIPSI), Sekretariat the rest (REKAP_NILAI holds the Data Perkembangan Akademik); the
+// Kartu Penulisan and the Seminar SK are attached by the system.
+const SEMINAR_KAPRODI_FILE_TYPES = ["BERKAS_SKRIPSI"];
+const KAPRODI_LOCKED_STATUSES = ["VALID", "DISPOSISI_SENT", "COMPLETED"];
+
+// Types Kaprodi checks; once Kaprodi has approved, they can no longer be replaced or sent back.
+function isKaprodiCheckedType(jenis, fileType) {
+  const types =
+    jenis === JENIS.SEMINAR_BISNIS_DIGITAL
+      ? SEMINAR_KAPRODI_FILE_TYPES
+      : [...KAPRODI_REQUIRED_FILE_TYPES, ...KAPRODI_OPTIONAL_FILE_TYPES];
+  return types.includes(fileType);
+}
+const SEMINAR_SEKRETARIAT_FILE_TYPES = [
+  "PAS_FOTO",
+  "KTM",
+  "BUKTI_PEMBAYARAN",
+  "REKAP_NILAI",
+];
+
 const VALID_SIDANG_STATUSES = [
   "DRAFT",
   "SUBMITTED",
@@ -208,22 +423,162 @@ const VALID_SIDANG_STATUSES = [
   "WAITING_FOR_DISPOSISI",
   "WAITING_FOR_SURAT",
   "COMPLETED",
-  "REJECTED",
 ];
 const VALID_FILE_STATUSES = ["SUBMITTED", "NEED_REUPLOAD", "VERIFIED"];
 
-// Returns the active (non-terminal) sidang or the most recent one
 async function getActiveSidang(conn, skripsiId) {
-  const [rows] = await conn.query(
-    `SELECT * FROM pengajuan_sidang
-     WHERE skripsi_id = ?
-     ORDER BY
-       CASE WHEN status NOT IN ('VERIFIED','WAITING_FOR_DISPOSISI','WAITING_FOR_SURAT','COMPLETED','REJECTED') THEN 0 ELSE 1 END ASC,
-       created_at DESC
-     LIMIT 1`,
+  return getActivePengajuanSidang(
+    conn,
+    skripsiId,
+    await resolveJenis(conn, skripsiId),
+  );
+}
+
+// DELETE + INSERT of one generated document (UNIQUE on pengajuan_sidang_id + file_type).
+async function upsertGeneratedFile(conn, pengajuanSidangId, { fileType, fileName, base64 }) {
+  await conn.query(
+    `DELETE FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ? AND file_type = ?`,
+    [pengajuanSidangId, fileType],
+  );
+  await conn.query(
+    `INSERT INTO pengajuan_sidang_files
+       (pengajuan_sidang_id, file_type, file_name, mime_type, file_content, source, status)
+     VALUES (?, ?, ?, 'application/pdf', ?, 'SYSTEM', 'VERIFIED')`,
+    [pengajuanSidangId, fileType, fileName, base64],
+  );
+}
+
+// Documents are rendered before the transaction that stores them, so no row lock or pool connection
+// is held while Chromium runs. The transaction then re-reads the row under a lock and refuses (409)
+// if any of the fields the documents print changed in between.
+function rowFingerprint(row, fields) {
+  return JSON.stringify(
+    fields.map((k) => {
+      const v = row?.[k] ?? null;
+      return v instanceof Date ? v.getTime() : v === null ? null : String(v);
+    }),
+  );
+}
+
+const KAPRODI_FORM_FIELDS = [
+  "status",
+  "tempat_lahir",
+  "tgl_lahir",
+  "alamat",
+  "no_hp",
+  "no_wa",
+  "status_pernikahan",
+  "ipk",
+  "semua_mk_lulus",
+  "penguji1_nidn",
+  "penguji2_nidn",
+];
+const DISPOSISI_FIELDS = [
+  "status",
+  "tanggal_sidang",
+  "waktu_sidang",
+  "tempat_sidang",
+  "penguji1_nidn",
+  "penguji2_nidn",
+];
+const CHANGED_WHILE_PROCESSING_MESSAGE =
+  "Data pengajuan berubah saat sedang diproses. Silakan muat ulang halaman dan kirim kembali.";
+
+// The Surat Permohonan Seminar: generated at Kaprodi submit with the disposisi half blank, and
+// regenerated at disposisi with it filled in and signed by Kaprodi. Kept in the slot of the
+// Skripsi's Lembar Permohonan Ujian.
+async function buildPermohonanSeminar(queryable, skripsiId, kaprodi, { disposisi = false } = {}) {
+  const [[row]] = await queryable.query(
+    `SELECT s.npm, s.judul, m.nama AS nama_mahasiswa, ps.nama AS prodi_nama,
+            ps.kaprodi_staff_usr_id, staf.nama AS nama_kaprodi,
+            u.signature_image AS mahasiswa_sig, dp.nama AS penguji_nama
+     FROM skripsi s
+     JOIN mahasiswa m ON m.npm = s.npm
+     JOIN program_studi ps ON ps.id = s.program_studi_id
+     LEFT JOIN staf ON staf.usr_id = ps.kaprodi_staff_usr_id
+     LEFT JOIN users u ON u.npm = s.npm AND u.is_active = 1
+     LEFT JOIN dosen dp ON dp.nidn = ?
+     WHERE s.id = ? LIMIT 1`,
+    [kaprodi.penguji1_nidn ?? null, skripsiId],
+  );
+  const kaprodiSig = disposisi
+    ? await getStaffSignature(queryable, row.kaprodi_staff_usr_id)
+    : null;
+  assertSignatures([
+    { role: "Mahasiswa", nama: row.nama_mahasiswa, signatureImage: row.mahasiswa_sig },
+    ...(disposisi
+      ? [{ role: "Kaprodi", nama: row.nama_kaprodi, signatureImage: kaprodiSig }]
+      : []),
+  ]);
+
+  const tanggalSidang = disposisi && kaprodi.tanggal_sidang ? new Date(kaprodi.tanggal_sidang) : null;
+  const buffer = await generatePermohonanSeminarProposalFTI({
+    // The letter stays dated the day the student submitted it.
+    tanggal: formatTanggal(disposisi && kaprodi.submitted_at ? new Date(kaprodi.submitted_at) : new Date()),
+    programStudi: row.prodi_nama,
+    mahasiswa: {
+      nama: row.nama_mahasiswa,
+      npm: row.npm,
+      tempatTanggalLahir: `${kaprodi.tempat_lahir ?? ""}, ${kaprodi.tgl_lahir ? formatTanggal(new Date(kaprodi.tgl_lahir)) : ""}`,
+      alamat: kaprodi.alamat ?? "",
+      noHp: kaprodi.no_hp ?? "",
+      noWa: kaprodi.no_wa ?? "",
+      judulSkripsi: row.judul ?? "",
+      signatureBase64: row.mahasiswa_sig,
+    },
+    ketuaProgramStudi: { nama: row.nama_kaprodi ?? "", signatureBase64: kaprodiSig },
+    disposisi: {
+      tanggalDisposisi:
+        disposisi && kaprodi.tanggal_disposisi ? formatTanggal(new Date(kaprodi.tanggal_disposisi)) : "",
+      penguji: disposisi ? (row.penguji_nama ?? "") : "",
+      hariTanggal: tanggalSidang
+        ? `${tanggalSidang.toLocaleDateString("id-ID", { weekday: "long" })}, ${formatTanggal(tanggalSidang)}`
+        : "",
+      waktu: disposisi ? formatWaktuSidang(kaprodi.waktu_sidang, 90) : "",
+    },
+  });
+
+  return {
+    fileType: "LEMBAR_PERMOHONAN_UJIAN",
+    fileName: `Surat_Permohonan_Seminar_${row.npm}.pdf`,
+    base64: Buffer.from(buffer).toString("base64"),
+  };
+}
+
+// Read endpoints only: ?jenis= shows a finished phase (the Seminar pengajuan after the switch to Skripsi).
+async function getSidangForRead(skripsiId, requestedJenis) {
+  return getActivePengajuanSidang(
+    db,
+    skripsiId,
+    await resolveReadJenis(db, skripsiId, requestedJenis),
+  );
+}
+
+// These records hold KTM, pas foto, address and phone numbers, so reads are limited to
+// the owning student, Sekretariat, and the Kaprodi of the skripsi's prodi.
+async function canReadPengajuanSidang(req, skripsiId) {
+  const [[skripsi]] = await db.query(
+    `SELECT npm, program_studi_id FROM skripsi WHERE id = ? LIMIT 1`,
     [skripsiId],
   );
-  return rows[0] ?? null;
+  if (!skripsi) return false;
+  if (req.user.hasRole("SEKRETARIAT")) return true;
+  if (req.user.hasRole("KAPRODI")) {
+    return isKaprodiOfProgramStudi(req.user.id, skripsi.program_studi_id);
+  }
+  if (req.user.hasRole("STUDENT")) {
+    return (await getStudentNpm(req.user.id)) === skripsi.npm;
+  }
+  return false;
+}
+
+async function isSkripsiOwnedBy(queryable, skripsiId, npm) {
+  if (!npm) return false;
+  const [[row]] = await queryable.query(
+    `SELECT id FROM skripsi WHERE id = ? AND npm = ? LIMIT 1`,
+    [skripsiId, npm],
+  );
+  return !!row;
 }
 
 // The consultation-completion auto-init can create an original sidang draft
@@ -238,7 +593,9 @@ async function attachOpenSidangPeriodIfMissing(conn, sidang, openPeriod) {
   }
 
   const period =
-    openPeriod === undefined ? await getSidangOpenPeriod() : openPeriod;
+    openPeriod === undefined
+      ? await getSidangOpenPeriod(sidang.jenis)
+      : openPeriod;
   if (!period) return { attached: false, period: null };
 
   await conn.query(
@@ -250,6 +607,13 @@ async function attachOpenSidangPeriodIfMissing(conn, sidang, openPeriod) {
     [period.id, sidang.id],
   );
   return { attached: true, period };
+}
+
+// Whether the student's next write on this pengajuan needs an open sidang period (ujian ulang is exempt).
+function isSidangPeriodRequired(sidang, { firstSubmit = false } = {}) {
+  if (Number(sidang.ujian_ke) !== 1) return false;
+  if (sidang.sidang_submission_period_id == null) return true;
+  return firstSubmit && sidang.status === "DRAFT";
 }
 
 exports.initPengajuanSidang = async (req, res, next) => {
@@ -275,31 +639,39 @@ exports.initPengajuanSidang = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
-    // Prerequisite: skripsi must be COMPLETED
-    const [[skripsiRow]] = await conn.query(
-      `SELECT id, perlu_surat_pengantar FROM skripsi WHERE id = ? AND npm = ? AND status = 'COMPLETED' LIMIT 1`,
-      [skripsiId, npm],
+    const jenis = await resolveJenis(conn, skripsiId);
+
+    const skripsiRow = await getSkripsiReadyForSidang(
+      conn,
+      skripsiId,
+      npm,
+      jenis,
     );
     if (!skripsiRow) {
       return res
         .status(400)
         .json({ ok: false, message: "Konsultasi skripsi belum selesai" });
     }
+    const registrationBlock = await getSkripsiRegistrationBlock(
+      conn,
+      skripsiId,
+      jenis,
+    );
+    if (registrationBlock) {
+      return res.status(409).json({ ok: false, message: registrationBlock });
+    }
 
     // Determine if this is an ujian ulang (re-exam) or original sidang
-    const [[latestSidang]] = await conn.query(
-      `SELECT id, hasil_sidang FROM sidang WHERE skripsi_id = ? ORDER BY id DESC LIMIT 1`,
-      [skripsiId],
-    );
+    const latestSidang = await getLatestSidang(conn, skripsiId, jenis);
     const isUjianUlang = !!(
       latestSidang && latestSidang.hasil_sidang === "TIDAK_LULUS"
     );
 
     if (isUjianUlang) {
-      // Ujian ulang: prerequisite is revisi_pasca_sidang completed
+      // Ujian ulang: prerequisite is the failed sidang's revisi_pasca_sidang completed
       const [[revisiRow]] = await conn.query(
-        `SELECT id, is_completed FROM revisi_pasca_sidang WHERE skripsi_id = ? LIMIT 1`,
-        [skripsiId],
+        `SELECT id, is_completed FROM revisi_pasca_sidang WHERE sidang_id = ? LIMIT 1`,
+        [latestSidang.id],
       );
       if (!revisiRow || !revisiRow.is_completed) {
         return res
@@ -309,8 +681,8 @@ exports.initPengajuanSidang = async (req, res, next) => {
     } else {
       // Original flow: Kaprodi form must be VALID
       const [[latestSidangForKaprodi]] = await conn.query(
-        `SELECT id FROM pengajuan_sidang WHERE skripsi_id = ? ORDER BY id DESC LIMIT 1`,
-        [skripsiId],
+        `SELECT id FROM pengajuan_sidang WHERE skripsi_id = ? AND jenis = ? ORDER BY id DESC LIMIT 1`,
+        [skripsiId, jenis],
       );
       const [[kaprodiRow]] = latestSidangForKaprodi
         ? await conn.query(
@@ -330,12 +702,12 @@ exports.initPengajuanSidang = async (req, res, next) => {
     // so they must also prevent creating a new row.
     const [[activeRow]] = await conn.query(
       `SELECT id, status, submitted_at FROM pengajuan_sidang
-       WHERE skripsi_id = ? AND status NOT IN ('COMPLETED','REJECTED')
+       WHERE skripsi_id = ? AND jenis = ? AND status <> 'COMPLETED'
        ORDER BY
          CASE WHEN status = 'DRAFT' AND submitted_at IS NULL THEN 0 ELSE 1 END ASC,
          created_at DESC
        LIMIT 1`,
-      [skripsiId],
+      [skripsiId, jenis],
     );
 
     await conn.beginTransaction();
@@ -363,17 +735,12 @@ exports.initPengajuanSidang = async (req, res, next) => {
         });
       }
     } else {
-      // Count existing sidang rows to determine ujian_ke
-      const [[{ sidangCount }]] = await conn.query(
-        `SELECT COUNT(*) AS sidangCount FROM sidang WHERE skripsi_id = ?`,
-        [skripsiId],
-      );
-      const ujianKe = Number(sidangCount) + 1;
+      const ujianKe = (await countSidang(conn, skripsiId, jenis)) + 1;
 
       // Gate by period for original flow only (ujian ulang is exempt)
       let sidangPeriodId = null;
       if (!isUjianUlang) {
-        const openPeriod = await getSidangOpenPeriod();
+        const openPeriod = await getSidangOpenPeriod(jenis);
         if (!openPeriod) {
           await conn.rollback();
           txStarted = false;
@@ -386,8 +753,8 @@ exports.initPengajuanSidang = async (req, res, next) => {
       }
 
       const [ins] = await conn.query(
-        `INSERT INTO pengajuan_sidang (skripsi_id, status, ujian_ke, sidang_submission_period_id) VALUES (?, 'DRAFT', ?, ?)`,
-        [skripsiId, ujianKe, sidangPeriodId],
+        `INSERT INTO pengajuan_sidang (skripsi_id, jenis, status, ujian_ke, sidang_submission_period_id) VALUES (?, ?, 'DRAFT', ?, ?)`,
+        [skripsiId, jenis, ujianKe, sidangPeriodId],
       );
       sidangId = ins.insertId;
       isNew = true;
@@ -415,79 +782,17 @@ exports.initPengajuanSidang = async (req, res, next) => {
           message: "File kartu konsultasi skripsi belum digenerate",
         });
       }
-      await conn.query(
-        `DELETE FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ? AND file_type = 'KARTU_KONSULTASI_SKRIPSI'`,
+      await attachSidangSystemFiles(conn, sidangId, skripsiId);
+      const [[skAttached]] = await conn.query(
+        `SELECT id FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ? AND file_type = 'SK_PENUNJUKAN_PEMBIMBING' LIMIT 1`,
         [sidangId],
       );
-      await conn.query(
-        `INSERT INTO pengajuan_sidang_files
-           (pengajuan_sidang_id, file_type, file_name, mime_type, file_content, source, status)
-         VALUES (?, 'KARTU_KONSULTASI_SKRIPSI', ?, ?, ?, 'SYSTEM', 'VERIFIED')`,
-        [
-          sidangId,
-          kartuSkripsi.file_name,
-          MIME_DOCX,
-          kartuSkripsi.file_content,
-        ],
-      );
-
-      const [[skPembimbingRow]] = await conn.query(
-        `SELECT f.file_content, f.file_name, f.mime_type
-         FROM pengajuan_sk_penelitian_files f
-         INNER JOIN pengajuan_sk_penelitian psk ON psk.id = f.pengajuan_sk_penelitian_id
-         WHERE psk.outline_id = (SELECT outline_id FROM skripsi WHERE id = ? LIMIT 1)
-           AND f.file_type = 'SK_PENUNJUKAN_PEMBIMBING'
-         ORDER BY f.created_at DESC LIMIT 1`,
-        [skripsiId],
-      );
-      if (!skPembimbingRow) {
+      if (!skAttached) {
         await conn.rollback();
         txStarted = false;
         return res
           .status(400)
           .json({ ok: false, message: "File SK Pembimbing tidak ditemukan" });
-      }
-      await conn.query(
-        `DELETE FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ? AND file_type = 'SK_PENUNJUKAN_PEMBIMBING'`,
-        [sidangId],
-      );
-      await conn.query(
-        `INSERT INTO pengajuan_sidang_files
-           (pengajuan_sidang_id, file_type, file_name, mime_type, file_content, source, status)
-         VALUES (?, 'SK_PENUNJUKAN_PEMBIMBING', ?, ?, ?, 'SYSTEM', 'VERIFIED')`,
-        [
-          sidangId,
-          skPembimbingRow.file_name,
-          skPembimbingRow.mime_type ?? null,
-          skPembimbingRow.file_content,
-        ],
-      );
-
-      const [[suratPenyelesaianRow]] = await conn.query(
-        `SELECT f.file_content, f.file_name, f.mime_type
-         FROM pengajuan_sk_penelitian_files f
-         INNER JOIN pengajuan_sk_penelitian psk ON psk.id = f.pengajuan_sk_penelitian_id
-         WHERE psk.outline_id = (SELECT outline_id FROM skripsi WHERE id = ? LIMIT 1)
-           AND f.file_type = 'SURAT_PENYELESAIAN_SKRIPSI'
-         ORDER BY f.created_at DESC LIMIT 1`,
-        [skripsiId],
-      );
-      if (suratPenyelesaianRow) {
-        await conn.query(
-          `DELETE FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ? AND file_type = 'SURAT_PERNYATAAN_PENYELESAIAN'`,
-          [sidangId],
-        );
-        await conn.query(
-          `INSERT INTO pengajuan_sidang_files
-             (pengajuan_sidang_id, file_type, file_name, mime_type, file_content, source, status)
-           VALUES (?, 'SURAT_PERNYATAAN_PENYELESAIAN', ?, ?, ?, 'SYSTEM', 'VERIFIED')`,
-          [
-            sidangId,
-            suratPenyelesaianRow.file_name,
-            suratPenyelesaianRow.mime_type ?? null,
-            suratPenyelesaianRow.file_content,
-          ],
-        );
       }
     }
     // Ujian ulang: no system files auto-pulled; student uploads only BUKTI_PEMBAYARAN + BERKAS_SKRIPSI
@@ -523,35 +828,56 @@ exports.getPengajuanSidang = async (req, res, next) => {
     if (!Number.isFinite(skripsiId) || skripsiId <= 0) {
       return res.status(400).json({ ok: false, message: "Invalid skripsiId" });
     }
+    if (!(await canReadPengajuanSidang(req, skripsiId))) {
+      return res.status(403).json({ ok: false, message: "Forbidden" });
+    }
 
-    const sidang = await getActiveSidang(db, skripsiId);
+    const sidang = await getSidangForRead(skripsiId, req.query?.jenis);
     if (!sidang) {
       return res
         .status(404)
         .json({ ok: false, message: "Pengajuan Sidang tidak ditemukan" });
     }
 
-    const [[mahasiswaInfo]] = await db.query(
-      `SELECT s.npm, m.nama AS nama_mahasiswa, m.sks, s.program_studi_id,
-              ps.nama AS program_studi_nama, s.perlu_surat_pengantar
-       FROM skripsi s
-       JOIN mahasiswa m ON m.npm = s.npm
-       JOIN program_studi ps ON ps.id = s.program_studi_id
-       WHERE s.id = ? LIMIT 1`,
-      [skripsiId],
-    );
-
-    const [files] = await db.query(
-      `SELECT id, file_type, file_name, mime_type, source, status, kaprodi_status, kaprodi_verified_at, created_at
-       FROM pengajuan_sidang_files
-       WHERE pengajuan_sidang_id = ?
-       ORDER BY file_type ASC`,
-      [sidang.id],
-    );
+    const [
+      [[mahasiswaInfo]],
+      [files],
+      currentJenis,
+      pengujiRule,
+      skripsiRegistrationBlock,
+    ] = await Promise.all([
+      db.query(
+        `SELECT s.npm, m.nama AS nama_mahasiswa, m.sks, s.program_studi_id,
+                ps.nama AS program_studi_nama, s.perlu_surat_pengantar
+         FROM skripsi s
+         JOIN mahasiswa m ON m.npm = s.npm
+         JOIN program_studi ps ON ps.id = s.program_studi_id
+         WHERE s.id = ? LIMIT 1`,
+        [skripsiId],
+      ),
+      db.query(
+        `SELECT id, file_type, file_name, mime_type, source, status, kaprodi_status, kaprodi_verified_at, created_at
+         FROM pengajuan_sidang_files
+         WHERE pengajuan_sidang_id = ?
+         ORDER BY file_type ASC`,
+        [sidang.id],
+      ),
+      resolveJenis(db, skripsiId),
+      getPengujiRule(db, skripsiId, sidang.jenis),
+      getSkripsiRegistrationBlock(db, skripsiId, sidang.jenis),
+    ]);
 
     return res.json({
       ok: true,
-      data: { sidang, mahasiswa: mahasiswaInfo ?? null, files },
+      data: {
+        sidang,
+        mahasiswa: mahasiswaInfo ?? null,
+        files,
+        currentJenis,
+        pengujiRule,
+        skripsiRegistrationBlock,
+        periodRequired: isSidangPeriodRequired(sidang, { firstSubmit: true }),
+      },
     });
   } catch (err) {
     next(err);
@@ -603,6 +929,21 @@ exports.uploadFiles = async (req, res, next) => {
           message: `fileName wajib diisi untuk ${f.fileType}`,
         });
       }
+      if (String(f.fileName).trim().length > 255) {
+        return res.status(400).json({
+          ok: false,
+          message: `fileName untuk ${f.fileType} maksimal 255 karakter`,
+        });
+      }
+      const uploadError = validateUpload(
+        f.fileContent,
+        String(f.fileName).trim(),
+        UPLOAD_RULE_BY_FILE_TYPE[f.fileType] ?? UPLOAD_RULES.DOCUMENT,
+        FILE_LABELS[f.fileType] ?? f.fileType,
+      );
+      if (uploadError) {
+        return res.status(400).json({ ok: false, message: uploadError });
+      }
     }
 
     const fileTypes = files.map((f) => f.fileType);
@@ -612,11 +953,24 @@ exports.uploadFiles = async (req, res, next) => {
         .json({ ok: false, message: "fileType tidak boleh duplikat" });
     }
 
+    const npm = await getStudentNpm(req.user.id);
+    if (!(await isSkripsiOwnedBy(db, skripsiId, npm))) {
+      return res.status(403).json({ ok: false, message: "Forbidden" });
+    }
+
     const sidang = await getActiveSidang(db, skripsiId);
     if (!sidang) {
       return res
         .status(404)
         .json({ ok: false, message: "Pengajuan Sidang tidak ditemukan" });
+    }
+    const registrationBlock = await getSkripsiRegistrationBlock(
+      db,
+      skripsiId,
+      sidang.jenis,
+    );
+    if (registrationBlock) {
+      return res.status(409).json({ ok: false, message: registrationBlock });
     }
     if (sidang.status !== "DRAFT" && sidang.status !== "NEED_REVISION") {
       return res.status(409).json({
@@ -626,26 +980,51 @@ exports.uploadFiles = async (req, res, next) => {
       });
     }
 
-    const [[kaprodiRow]] = sidang
-      ? await db.query(
-          `SELECT status FROM pengajuan_sidang_kaprodi WHERE pengajuan_sidang_id = ? LIMIT 1`,
-          [sidang.id],
-        )
-      : [[null]];
+    const [[kaprodiRow]] = await db.query(
+      `SELECT status FROM pengajuan_sidang_kaprodi WHERE pengajuan_sidang_id = ? LIMIT 1`,
+      [sidang.id],
+    );
 
-    const kaprodiNotYetValid = kaprodiRow && kaprodiRow.status !== "VALID";
-    if (kaprodiNotYetValid) {
-      const forbidden = files.filter(
+    const isSeminar = sidang.jenis === JENIS.SEMINAR_BISNIS_DIGITAL;
+    if (isSeminar) {
+      const notForSeminar = files.filter(
         (f) =>
-          !KAPRODI_REQUIRED_FILE_TYPES.includes(f.fileType) &&
-          !KAPRODI_OPTIONAL_FILE_TYPES.includes(f.fileType),
+          !SEMINAR_KAPRODI_FILE_TYPES.includes(f.fileType) &&
+          !SEMINAR_SEKRETARIAT_FILE_TYPES.includes(f.fileType),
       );
-      if (forbidden.length > 0) {
+      if (notForSeminar.length > 0) {
         return res.status(400).json({
           ok: false,
-          message: `File berikut belum bisa diunggah sebelum Kaprodi menyetujui: ${forbidden.map((f) => f.fileType).join(", ")}`,
+          message: `File berikut bukan berkas seminar proposal: ${notForSeminar.map((f) => f.fileType).join(", ")}`,
         });
       }
+    }
+
+    const kaprodiPhaseError = (kaprodiStatus) => {
+      if (
+        KAPRODI_LOCKED_STATUSES.includes(kaprodiStatus) &&
+        files.some((f) => isKaprodiCheckedType(sidang.jenis, f.fileType))
+      ) {
+        return "File ini sudah disetujui Kaprodi dan tidak dapat diganti.";
+      }
+      // No Kaprodi row yet (an ujian ulang draft before the Kaprodi step) counts as not yet VALID.
+      if (kaprodiStatus !== "VALID") {
+        const uploadableBeforeValid = isSeminar
+          ? SEMINAR_KAPRODI_FILE_TYPES
+          : [...KAPRODI_REQUIRED_FILE_TYPES, ...KAPRODI_OPTIONAL_FILE_TYPES];
+        const forbidden = files.filter(
+          (f) => !uploadableBeforeValid.includes(f.fileType),
+        );
+        if (forbidden.length > 0) {
+          return `File berikut belum bisa diunggah sebelum Kaprodi menyetujui: ${forbidden.map((f) => f.fileType).join(", ")}`;
+        }
+      }
+      return null;
+    };
+
+    const earlyPhaseError = kaprodiPhaseError(kaprodiRow?.status);
+    if (earlyPhaseError) {
+      return res.status(400).json({ ok: false, message: earlyPhaseError });
     }
 
     const conn = await db.getConnection();
@@ -653,6 +1032,33 @@ exports.uploadFiles = async (req, res, next) => {
     try {
       await conn.beginTransaction();
       txStarted = true;
+
+      // Re-checked under a lock: a submit or Sekretariat VERIFY may have landed since the read above.
+      const [[locked]] = await conn.query(
+        `SELECT status FROM pengajuan_sidang WHERE id = ? FOR UPDATE`,
+        [sidang.id],
+      );
+      if (locked?.status !== "DRAFT" && locked?.status !== "NEED_REVISION") {
+        await conn.rollback();
+        txStarted = false;
+        return res.status(409).json({
+          ok: false,
+          message:
+            "File hanya bisa diunggah saat status DRAFT atau NEED_REVISION",
+        });
+      }
+
+      // Same lock order as reviewKaprodi (pengajuan_sidang, then the Kaprodi row).
+      const [[lockedKaprodi]] = await conn.query(
+        `SELECT status FROM pengajuan_sidang_kaprodi WHERE pengajuan_sidang_id = ? FOR UPDATE`,
+        [sidang.id],
+      );
+      const lockedPhaseError = kaprodiPhaseError(lockedKaprodi?.status);
+      if (lockedPhaseError) {
+        await conn.rollback();
+        txStarted = false;
+        return res.status(400).json({ ok: false, message: lockedPhaseError });
+      }
 
       for (const f of files) {
         const [[existing]] = await conn.query(
@@ -682,7 +1088,7 @@ exports.uploadFiles = async (req, res, next) => {
             sidang.id,
             f.fileType,
             String(f.fileName).trim(),
-            f.mimeType ?? null,
+            mimeFromFileName(String(f.fileName).trim()),
             String(f.fileContent),
             carryKaprodiStatus,
             carryVerifiedAt,
@@ -741,16 +1147,25 @@ exports.submitPengajuanSidang = async (req, res, next) => {
         .status(400)
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
+    if (!(await isSkripsiOwnedBy(conn, skripsiId, npm))) {
+      return res.status(403).json({ ok: false, message: "Forbidden" });
+    }
+    const jenis = await resolveJenis(conn, skripsiId);
+    const registrationBlock = await getSkripsiRegistrationBlock(
+      conn,
+      skripsiId,
+      jenis,
+    );
+    if (registrationBlock) {
+      return res.status(409).json({ ok: false, message: registrationBlock });
+    }
 
     await conn.beginTransaction();
     txStarted = true;
 
-    const [[sidang]] = await conn.query(
-      `SELECT * FROM pengajuan_sidang
-       WHERE skripsi_id = ? AND status NOT IN ('VERIFIED','WAITING_FOR_DISPOSISI','WAITING_FOR_SURAT','COMPLETED','REJECTED')
-       ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
-      [skripsiId],
-    );
+    const sidang = await getEditablePengajuanSidang(conn, skripsiId, jenis, {
+      forUpdate: true,
+    });
     if (!sidang) {
       await conn.rollback();
       txStarted = false;
@@ -768,13 +1183,24 @@ exports.submitPengajuanSidang = async (req, res, next) => {
       });
     }
 
+    // Sekretariat can only act on a pengajuan Kaprodi has validated, so it can't be sent before.
+    const [[kaprodiForSubmit]] = await conn.query(
+      `SELECT status FROM pengajuan_sidang_kaprodi WHERE pengajuan_sidang_id = ? LIMIT 1`,
+      [sidang.id],
+    );
+    if (kaprodiForSubmit?.status !== "VALID") {
+      await conn.rollback();
+      txStarted = false;
+      return res.status(409).json({
+        ok: false,
+        message: "Pengajuan belum disetujui oleh Kaprodi.",
+      });
+    }
+
     // Gate original first submissions by period, and repair legacy/auto-created
     // drafts that predate an open period by assigning it once.
-    const requiresOpenPeriod =
-      sidang.ujian_ke === 1 &&
-      (sidang.status === "DRAFT" || sidang.sidang_submission_period_id == null);
-    if (requiresOpenPeriod) {
-      const openPeriod = await getSidangOpenPeriod();
+    if (isSidangPeriodRequired(sidang, { firstSubmit: true })) {
+      const openPeriod = await getSidangOpenPeriod(jenis);
       if (!openPeriod) {
         await conn.rollback();
         txStarted = false;
@@ -790,7 +1216,9 @@ exports.submitPengajuanSidang = async (req, res, next) => {
       `SELECT perlu_surat_pengantar FROM skripsi WHERE id = ? LIMIT 1`,
       [skripsiId],
     );
-    const perluSuratKeterangan = skripsiForSubmit?.perlu_surat_pengantar === 1;
+    const isSeminar = sidang.jenis === JENIS.SEMINAR_BISNIS_DIGITAL;
+    const perluSuratKeterangan =
+      !isSeminar && skripsiForSubmit?.perlu_surat_pengantar === 1;
 
     // Validate required files are present
     const [existingFiles] = await conn.query(
@@ -799,41 +1227,24 @@ exports.submitPengajuanSidang = async (req, res, next) => {
     );
     const existingTypes = new Set(existingFiles.map((f) => f.file_type));
 
-    if (sidang.ujian_ke > 1) {
-      // Ujian ulang: only BUKTI_PEMBAYARAN and BERKAS_SKRIPSI required
-      const ujianUlangRequired = ["BUKTI_PEMBAYARAN", "BERKAS_SKRIPSI"];
-      const missing = ujianUlangRequired.filter((t) => !existingTypes.has(t));
-      if (missing.length > 0) {
-        await conn.rollback();
-        txStarted = false;
-        return res.status(400).json({
-          ok: false,
-          message: `File berikut belum diunggah: ${missing.join(", ")}`,
-        });
-      }
-    } else {
-      // Original flow: all required uploads must be present
-      const requiredUploads = REQUIRED_FILE_TYPES.filter(
-        (t) => !SYSTEM_FILE_TYPES.includes(t),
-      );
-      const missingUploads = requiredUploads.filter(
-        (t) => !existingTypes.has(t),
-      );
-      if (missingUploads.length > 0) {
-        await conn.rollback();
-        txStarted = false;
-        return res.status(400).json({
-          ok: false,
-          message: `File berikut belum diunggah: ${missingUploads.join(", ")}`,
-        });
-      }
-      if (perluSuratKeterangan && !existingTypes.has("SURAT_KETERANGAN")) {
-        await conn.rollback();
-        txStarted = false;
-        return res
-          .status(400)
-          .json({ ok: false, message: "File SURAT_KETERANGAN belum diunggah" });
-      }
+    const requiredUploads = isSeminar
+      ? [...SEMINAR_KAPRODI_FILE_TYPES, ...SEMINAR_SEKRETARIAT_FILE_TYPES]
+      : REQUIRED_FILE_TYPES.filter((t) => !SYSTEM_FILE_TYPES.includes(t));
+    const missingUploads = requiredUploads.filter((t) => !existingTypes.has(t));
+    if (missingUploads.length > 0) {
+      await conn.rollback();
+      txStarted = false;
+      return res.status(400).json({
+        ok: false,
+        message: `File berikut belum diunggah: ${missingUploads.join(", ")}`,
+      });
+    }
+    if (perluSuratKeterangan && !existingTypes.has("SURAT_KETERANGAN")) {
+      await conn.rollback();
+      txStarted = false;
+      return res
+        .status(400)
+        .json({ ok: false, message: "File SURAT_KETERANGAN belum diunggah" });
     }
 
     await conn.query(
@@ -848,18 +1259,12 @@ exports.submitPengajuanSidang = async (req, res, next) => {
       [npm],
     );
     const namaMahasiswa = mahasiswaRow?.nama ?? npm;
-    const [sekRows] = await conn.query(
-      `SELECT u.id FROM users u
-       JOIN user_roles ur ON ur.user_id = u.id
-       JOIN roles r ON r.id = ur.role_id
-       WHERE r.code = 'SEKRETARIAT'`,
-    );
-    for (const sek of sekRows) {
+    for (const sekId of await getSekretariatUserIds(conn)) {
       await insertNotification(
         conn,
-        sek.id,
+        sekId,
         "SIDANG_SUBMITTED",
-        `Mahasiswa ${namaMahasiswa} mengajukan Sidang Skripsi`,
+        `Mahasiswa ${namaMahasiswa} mengajukan ${kegiatanLabel(sidang.jenis)}`,
         "/sekretariat/pengajuan-sidang",
       );
     }
@@ -911,16 +1316,14 @@ exports.reviewFile = async (req, res, next) => {
         message: `status harus salah satu dari: ${VALID_FILE_STATUSES.join(", ")}`,
       });
     }
+    const jenis = await resolveJenis(conn, skripsiId);
 
     await conn.beginTransaction();
     txStarted = true;
 
-    const [[sidang]] = await conn.query(
-      `SELECT * FROM pengajuan_sidang
-       WHERE skripsi_id = ? AND status NOT IN ('VERIFIED','WAITING_FOR_DISPOSISI','WAITING_FOR_SURAT','COMPLETED','REJECTED')
-       ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
-      [skripsiId],
-    );
+    const sidang = await getEditablePengajuanSidang(conn, skripsiId, jenis, {
+      forUpdate: true,
+    });
     if (!sidang) {
       await conn.rollback();
       txStarted = false;
@@ -948,6 +1351,22 @@ exports.reviewFile = async (req, res, next) => {
       return res
         .status(404)
         .json({ ok: false, message: `File ${fileType} tidak ditemukan` });
+    }
+
+    if (status === "NEED_REUPLOAD" && isKaprodiCheckedType(sidang.jenis, fileType)) {
+      const [[kaprodiForReview]] = await conn.query(
+        `SELECT status FROM pengajuan_sidang_kaprodi WHERE pengajuan_sidang_id = ? LIMIT 1`,
+        [sidang.id],
+      );
+      if (KAPRODI_LOCKED_STATUSES.includes(kaprodiForReview?.status)) {
+        await conn.rollback();
+        txStarted = false;
+        return res.status(400).json({
+          ok: false,
+          message:
+            "File ini sudah disetujui Kaprodi; Sekretariat tidak dapat meminta unggah ulang.",
+        });
+      }
     }
 
     await conn.query(
@@ -988,35 +1407,30 @@ exports.finalizePengajuanSidang = async (req, res, next) => {
       return res.status(400).json({ ok: false, message: "Invalid skripsiId" });
     }
 
+    // No reject (decided 2026-11-12): a rejected pengajuan left the student no way forward.
     const { action, catatanSekretariat } = req.body ?? {};
-    if (
-      action !== "VERIFY" &&
-      action !== "REJECT" &&
-      action !== "NEED_REVISION"
-    ) {
+    if (action !== "VERIFY" && action !== "NEED_REVISION") {
       return res.status(400).json({
         ok: false,
-        message: "action harus 'VERIFY', 'REJECT', atau 'NEED_REVISION'",
+        message: "action harus 'VERIFY' atau 'NEED_REVISION'",
       });
     }
     if (
-      (action === "REJECT" || action === "NEED_REVISION") &&
+      action === "NEED_REVISION" &&
       (!catatanSekretariat || !String(catatanSekretariat).trim())
     ) {
       return res
         .status(400)
         .json({ ok: false, message: "catatanSekretariat wajib diisi" });
     }
+    const jenis = await resolveJenis(conn, skripsiId);
 
     await conn.beginTransaction();
     txStarted = true;
 
-    const [[sidang]] = await conn.query(
-      `SELECT * FROM pengajuan_sidang
-       WHERE skripsi_id = ? AND status NOT IN ('VERIFIED','WAITING_FOR_DISPOSISI','WAITING_FOR_SURAT','COMPLETED','REJECTED')
-       ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
-      [skripsiId],
-    );
+    const sidang = await getEditablePengajuanSidang(conn, skripsiId, jenis, {
+      forUpdate: true,
+    });
     if (!sidang) {
       await conn.rollback();
       txStarted = false;
@@ -1056,18 +1470,13 @@ exports.finalizePengajuanSidang = async (req, res, next) => {
          WHERE id = ?`,
         [String(catatanSekretariat).trim(), sidang.id],
       );
-      const [[studentRow]] = await conn.query(
-        `SELECT u.id FROM users u
-         JOIN skripsi s ON s.npm = u.npm
-         WHERE s.id = ? AND u.is_active = 1 LIMIT 1`,
-        [skripsiId],
-      );
-      if (studentRow) {
+      const studentUserId = await getStudentUserId(conn, skripsiId);
+      if (studentUserId) {
         await insertNotification(
           conn,
-          studentRow.id,
+          studentUserId,
           "SIDANG_NEED_REVISION",
-          "Sekretariat meminta Anda mengunggah ulang dokumen pengajuan sidang",
+          `Sekretariat meminta Anda mengunggah ulang dokumen pengajuan ${kegiatanLabel(sidang.jenis)}`,
           "/student/pengajuan-sidang",
         );
       }
@@ -1079,131 +1488,82 @@ exports.finalizePengajuanSidang = async (req, res, next) => {
       });
     }
 
-    if (action === "VERIFY") {
-      // All required files must be VERIFIED
-      const [fileRows] = await conn.query(
-        `SELECT file_type, status FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ?`,
-        [sidang.id],
-      );
-      const fileMap = Object.fromEntries(
-        fileRows.map((f) => [f.file_type, f.status]),
-      );
+    // VERIFY: all required files must be VERIFIED
+    const [fileRows] = await conn.query(
+      `SELECT file_type, status FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ?`,
+      [sidang.id],
+    );
+    const fileMap = Object.fromEntries(
+      fileRows.map((f) => [f.file_type, f.status]),
+    );
 
-      if (sidang.ujian_ke > 1) {
-        // Ujian ulang: only check BUKTI_PEMBAYARAN and BERKAS_SKRIPSI
-        const ujianUlangRequired = ["BUKTI_PEMBAYARAN", "BERKAS_SKRIPSI"];
-        const unverified = ujianUlangRequired.filter(
-          (t) => fileMap[t] !== "VERIFIED",
-        );
-        if (unverified.length > 0) {
-          await conn.rollback();
-          txStarted = false;
-          return res.status(400).json({
-            ok: false,
-            message: `File berikut belum diverifikasi: ${unverified.join(", ")}`,
-          });
-        }
-      } else {
-        const [[skripsiForVerify]] = await conn.query(
-          `SELECT perlu_surat_pengantar FROM skripsi WHERE id = ? LIMIT 1`,
-          [skripsiId],
-        );
-        const perluSuratKeterangan =
-          skripsiForVerify?.perlu_surat_pengantar === 1;
+    const [[skripsiForVerify]] = await conn.query(
+      `SELECT perlu_surat_pengantar FROM skripsi WHERE id = ? LIMIT 1`,
+      [skripsiId],
+    );
+    const isSeminar = sidang.jenis === JENIS.SEMINAR_BISNIS_DIGITAL;
+    const perluSuratKeterangan =
+      !isSeminar && skripsiForVerify?.perlu_surat_pengantar === 1;
 
-        const unverified = REQUIRED_FILE_TYPES.filter(
-          (t) => !SYSTEM_FILE_TYPES.includes(t) && fileMap[t] !== "VERIFIED",
-        );
-        if (unverified.length > 0) {
-          await conn.rollback();
-          txStarted = false;
-          return res.status(400).json({
-            ok: false,
-            message: `File berikut belum diverifikasi: ${unverified.join(", ")}`,
-          });
-        }
-        if (
-          perluSuratKeterangan &&
-          fileMap["SURAT_KETERANGAN"] !== "VERIFIED"
-        ) {
-          await conn.rollback();
-          txStarted = false;
-          return res.status(400).json({
-            ok: false,
-            message: "File SURAT_KETERANGAN belum diverifikasi",
-          });
-        }
-      }
-
-      await conn.query(
-        `UPDATE pengajuan_sidang
-         SET status = 'WAITING_FOR_DISPOSISI',
-             catatan_sekretariat = ?,
-             verified_by_user_id = ?,
-             verified_at = CURRENT_TIMESTAMP,
-             updated_at = CURRENT_TIMESTAMP
-         WHERE id = ?`,
-        [
-          catatanSekretariat ? String(catatanSekretariat).trim() : null,
-          req.user.id,
-          sidang.id,
-        ],
-      );
-
-      // Notify mahasiswa
-      const [[studentRow]] = await conn.query(
-        `SELECT u.id FROM users u JOIN skripsi s ON s.npm = u.npm
-         WHERE s.id = ? AND u.is_active = 1 LIMIT 1`,
-        [skripsiId],
-      );
-      if (studentRow) {
-        await insertNotification(
-          conn,
-          studentRow.id,
-          "SIDANG_WAITING_FOR_DISPOSISI",
-          "Dokumen pengajuan sidang telah diverifikasi. Menunggu disposisi dari Kaprodi.",
-          "/student/pengajuan-sidang",
-        );
-      }
-
-      await conn.commit();
+    // The Seminar proposal is Kaprodi's to check, so Sekretariat only answers for the rest.
+    const sekretariatFileTypes = isSeminar
+      ? SEMINAR_SEKRETARIAT_FILE_TYPES
+      : REQUIRED_FILE_TYPES.filter((t) => !SYSTEM_FILE_TYPES.includes(t));
+    const unverified = sekretariatFileTypes.filter(
+      (t) => fileMap[t] !== "VERIFIED",
+    );
+    if (unverified.length > 0) {
+      await conn.rollback();
       txStarted = false;
-      return res.json({
-        ok: true,
-        message: "Pengajuan Sidang berhasil diverifikasi",
+      return res.status(400).json({
+        ok: false,
+        message: `File berikut belum diverifikasi: ${unverified.join(", ")}`,
+      });
+    }
+    if (
+      perluSuratKeterangan &&
+      fileMap["SURAT_KETERANGAN"] !== "VERIFIED"
+    ) {
+      await conn.rollback();
+      txStarted = false;
+      return res.status(400).json({
+        ok: false,
+        message: "File SURAT_KETERANGAN belum diverifikasi",
       });
     }
 
-    // REJECT
     await conn.query(
       `UPDATE pengajuan_sidang
-       SET status = 'REJECTED',
+       SET status = 'WAITING_FOR_DISPOSISI',
            catatan_sekretariat = ?,
            verified_by_user_id = ?,
            verified_at = CURRENT_TIMESTAMP,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = ?`,
-      [String(catatanSekretariat).trim(), req.user.id, sidang.id],
+      [
+        catatanSekretariat ? String(catatanSekretariat).trim() : null,
+        req.user.id,
+        sidang.id,
+      ],
     );
 
-    const [[studentRow]] = await conn.query(
-      `SELECT u.id FROM users u JOIN skripsi s ON s.npm = u.npm
-       WHERE s.id = ? AND u.is_active = 1 LIMIT 1`,
-      [skripsiId],
-    );
-    if (studentRow) {
+    const studentUserId = await getStudentUserId(conn, skripsiId);
+    if (studentUserId) {
       await insertNotification(
         conn,
-        studentRow.id,
-        "SIDANG_REJECTED",
-        "Pengajuan Sidang Skripsi Anda ditolak",
+        studentUserId,
+        "SIDANG_WAITING_FOR_DISPOSISI",
+        `Dokumen pengajuan ${kegiatanLabel(sidang.jenis)} telah diverifikasi. Menunggu disposisi dari Kaprodi.`,
         "/student/pengajuan-sidang",
       );
     }
 
     await conn.commit();
     txStarted = false;
-    return res.json({ ok: true, message: "Pengajuan Sidang ditolak" });
+    return res.json({
+      ok: true,
+      message: "Pengajuan Sidang berhasil diverifikasi",
+    });
   } catch (err) {
     try {
       if (txStarted) await conn.rollback();
@@ -1228,8 +1588,11 @@ exports.getFile = async (req, res, next) => {
         message: `fileType tidak valid: ${fileType}`,
       });
     }
+    if (!(await canReadPengajuanSidang(req, skripsiId))) {
+      return res.status(403).json({ ok: false, message: "Forbidden" });
+    }
 
-    const sidang = await getActiveSidang(db, skripsiId);
+    const sidang = await getSidangForRead(skripsiId, req.query?.jenis);
     if (!sidang) {
       return res
         .status(404)
@@ -1281,6 +1644,11 @@ exports.listForSekretariat = async (req, res, next) => {
       conditions.push("sk.program_studi_id = ?");
       params.push(programStudiIdParam);
     }
+    // Optional ?jenis=SKRIPSI|SEMINAR_BISNIS_DIGITAL; omitted lists both.
+    if (["SKRIPSI", "SEMINAR_BISNIS_DIGITAL"].includes(req.query?.jenis)) {
+      conditions.push("ps.jenis = ?");
+      params.push(req.query.jenis);
+    }
 
     const whereClause = `WHERE ${conditions.join(" AND ")}`;
 
@@ -1288,6 +1656,7 @@ exports.listForSekretariat = async (req, res, next) => {
       `SELECT
          ps.id,
          ps.skripsi_id,
+         ps.jenis,
          ps.status,
          ps.catatan_sekretariat,
          ps.submitted_at,
@@ -1296,11 +1665,14 @@ exports.listForSekretariat = async (req, res, next) => {
          m.nama AS nama_mahasiswa,
          sk.npm,
          sk.program_studi_id,
-         prog.nama AS program_studi_nama
+         prog.nama AS program_studi_nama,
+         COALESCE(lanjutan.judul_seminar, sk.judul) AS judul_skripsi
        FROM pengajuan_sidang ps
        LEFT JOIN skripsi sk ON sk.id = ps.skripsi_id
        LEFT JOIN mahasiswa m ON m.npm = sk.npm
        LEFT JOIN program_studi prog ON prog.id = sk.program_studi_id
+       LEFT JOIN sidang sd ON sd.pengajuan_sidang_id = ps.id
+       LEFT JOIN pengajuan_sk_skripsi_lanjutan lanjutan ON lanjutan.seminar_sidang_id = sd.id
        ${whereClause}
        ORDER BY ps.submitted_at DESC`,
       params,
@@ -1337,22 +1709,28 @@ exports.initKaprodi = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
-    const [[skripsiRow]] = await conn.query(
-      `SELECT id FROM skripsi WHERE id = ? AND npm = ? AND status = 'COMPLETED' LIMIT 1`,
-      [skripsiId, npm],
-    );
-    if (!skripsiRow) {
+    const jenis = await resolveJenis(conn, skripsiId);
+
+    if (!(await getSkripsiReadyForSidang(conn, skripsiId, npm, jenis))) {
       return res
         .status(400)
         .json({ ok: false, message: "Konsultasi skripsi belum selesai" });
+    }
+    const registrationBlock = await getSkripsiRegistrationBlock(
+      conn,
+      skripsiId,
+      jenis,
+    );
+    if (registrationBlock) {
+      return res.status(409).json({ ok: false, message: registrationBlock });
     }
 
     // Find the current active pengajuan_sidang for this student
     let [[activeSidang]] = await conn.query(
       `SELECT id, ujian_ke, status FROM pengajuan_sidang
-       WHERE skripsi_id = ? AND status NOT IN ('COMPLETED','REJECTED')
+       WHERE skripsi_id = ? AND jenis = ? AND status <> 'COMPLETED'
        ORDER BY id DESC LIMIT 1`,
-      [skripsiId],
+      [skripsiId, jenis],
     );
 
     // Check if a kaprodi row already exists for this specific pengajuan_sidang
@@ -1384,8 +1762,8 @@ exports.initKaprodi = async (req, res, next) => {
     // instead of creating a spurious new DRAFT pengajuan_sidang.
     if (!activeSidang) {
       const [[completedSidang]] = await conn.query(
-        `SELECT id FROM pengajuan_sidang WHERE skripsi_id = ? AND status = 'COMPLETED' ORDER BY id DESC LIMIT 1`,
-        [skripsiId],
+        `SELECT id FROM pengajuan_sidang WHERE skripsi_id = ? AND jenis = ? AND status = 'COMPLETED' ORDER BY id DESC LIMIT 1`,
+        [skripsiId, jenis],
       );
       if (completedSidang) {
         const [[existingKaprodi]] = await conn.query(
@@ -1402,12 +1780,17 @@ exports.initKaprodi = async (req, res, next) => {
       }
     }
 
-    const isUjianUlang = activeSidang && activeSidang.ujian_ke > 1;
+    // A pengajuan created here is numbered after the sidang already held (normally the TIDAK_LULUS
+    // revisi has already created the ujian ulang draft, so this is 1).
+    const ujianKe = activeSidang
+      ? Number(activeSidang.ujian_ke)
+      : (await countSidang(conn, skripsiId, jenis)) + 1;
+    const isUjianUlang = ujianKe > 1;
 
     // Gate by period for original flow only (ujian ulang is exempt)
     let openPeriod = null;
     if (!isUjianUlang) {
-      openPeriod = await getSidangOpenPeriod();
+      openPeriod = await getSidangOpenPeriod(jenis);
       if (!openPeriod) {
         return res.status(409).json({
           ok: false,
@@ -1422,10 +1805,10 @@ exports.initKaprodi = async (req, res, next) => {
     // Auto-create pengajuan_sidang DRAFT if missing (auto-init from konsultasi may have been skipped)
     if (!activeSidang) {
       const [sidangIns] = await conn.query(
-        `INSERT INTO pengajuan_sidang (skripsi_id, status, ujian_ke, sidang_submission_period_id) VALUES (?, 'DRAFT', 1, ?)`,
-        [skripsiId, openPeriod?.id ?? null],
+        `INSERT INTO pengajuan_sidang (skripsi_id, jenis, status, ujian_ke, sidang_submission_period_id) VALUES (?, ?, 'DRAFT', ?, ?)`,
+        [skripsiId, jenis, ujianKe, openPeriod?.id ?? null],
       );
-      activeSidang = { id: sidangIns.insertId, ujian_ke: 1 };
+      activeSidang = { id: sidangIns.insertId, ujian_ke: ujianKe };
     }
 
     const [ins] = await conn.query(
@@ -1434,17 +1817,7 @@ exports.initKaprodi = async (req, res, next) => {
     );
 
     if (!isUjianUlang) {
-      // Original flow: auto-create DRAFT pengajuan_sidang if needed and attach system files
-      let targetSidangId = activeSidang?.id;
-      if (!targetSidangId) {
-        const [sidangIns] = await conn.query(
-          `INSERT INTO pengajuan_sidang (skripsi_id, status, ujian_ke, sidang_submission_period_id) VALUES (?, 'DRAFT', 1, ?)`,
-          [skripsiId, openPeriod?.id ?? null],
-        );
-        targetSidangId = sidangIns.insertId;
-      }
-
-      await attachSidangSystemFiles(conn, targetSidangId, skripsiId);
+      await attachSidangSystemFiles(conn, activeSidang.id, skripsiId);
     }
     // Ujian ulang: no system files; student has already uploaded BUKTI_PEMBAYARAN + BERKAS_SKRIPSI
 
@@ -1472,24 +1845,66 @@ exports.getKaprodi = async (req, res, next) => {
     if (!Number.isFinite(skripsiId) || skripsiId <= 0) {
       return res.status(400).json({ ok: false, message: "Invalid skripsiId" });
     }
+    if (!(await canReadPengajuanSidang(req, skripsiId))) {
+      return res.status(403).json({ ok: false, message: "Forbidden" });
+    }
 
-    const activeSidangForGet = await getActiveSidang(db, skripsiId);
+    const activeSidangForGet = await getSidangForRead(skripsiId, req.query?.jenis);
     if (!activeSidangForGet) {
       return res.status(404).json({
         ok: false,
         message: "Pengajuan Sidang tidak ditemukan",
       });
     }
-    const [[kaprodi]] = await db.query(
-      `SELECT psk.*,
-              dpg1.nama AS penguji1_nama,
-              dpg2.nama AS penguji2_nama
-       FROM pengajuan_sidang_kaprodi psk
-       LEFT JOIN dosen dpg1 ON dpg1.nidn = psk.penguji1_nidn
-       LEFT JOIN dosen dpg2 ON dpg2.nidn = psk.penguji2_nidn
-       WHERE psk.pengajuan_sidang_id = ? LIMIT 1`,
-      [activeSidangForGet.id],
-    );
+    const [
+      [[kaprodi]],
+      [[autoData]],
+      [files],
+      currentJenis,
+      pengujiRule,
+      skripsiRegistrationBlock,
+    ] = await Promise.all([
+      db.query(
+        `SELECT psk.*,
+                dpg1.nama AS penguji1_nama,
+                dpg2.nama AS penguji2_nama
+         FROM pengajuan_sidang_kaprodi psk
+         LEFT JOIN dosen dpg1 ON dpg1.nidn = psk.penguji1_nidn
+         LEFT JOIN dosen dpg2 ON dpg2.nidn = psk.penguji2_nidn
+         WHERE psk.pengajuan_sidang_id = ? LIMIT 1`,
+        [activeSidangForGet.id],
+      ),
+      db.query(
+        `SELECT s.npm, m.nama AS nama_mahasiswa, m.sks, s.program_studi_id,
+                ps.nama AS program_studi_nama,
+                COALESCE(
+                  (SELECT l.judul_seminar FROM pengajuan_sk_skripsi_lanjutan l
+                   JOIN sidang sd ON sd.id = l.seminar_sidang_id
+                   WHERE sd.pengajuan_sidang_id = ?),
+                  s.judul
+                ) AS judul_skripsi,
+                s.pembimbing1_nidn, d1.nama AS pembimbing1_nama,
+                s.pembimbing2_nidn, d2.nama AS pembimbing2_nama,
+                m.tempat_lahir, m.tanggal_lahir, m.ipk
+         FROM skripsi s
+         JOIN mahasiswa m ON m.npm = s.npm
+         JOIN program_studi ps ON ps.id = s.program_studi_id
+         LEFT JOIN dosen d1 ON d1.nidn = s.pembimbing1_nidn
+         LEFT JOIN dosen d2 ON d2.nidn = s.pembimbing2_nidn
+         WHERE s.id = ? LIMIT 1`,
+        [activeSidangForGet.id, skripsiId],
+      ),
+      db.query(
+        `SELECT id, file_type, file_name, mime_type, source, status, kaprodi_status, kaprodi_verified_at, created_at
+         FROM pengajuan_sidang_files
+         WHERE pengajuan_sidang_id = ? AND file_type IN (?)
+         ORDER BY file_type ASC`,
+        [activeSidangForGet.id, KAPRODI_FILE_TYPES],
+      ),
+      resolveJenis(db, skripsiId),
+      getPengujiRule(db, skripsiId, activeSidangForGet.jenis),
+      getSkripsiRegistrationBlock(db, skripsiId, activeSidangForGet.jenis),
+    ]);
     if (!kaprodi) {
       return res.status(404).json({
         ok: false,
@@ -1497,41 +1912,9 @@ exports.getKaprodi = async (req, res, next) => {
       });
     }
 
-    const [[autoData]] = await db.query(
-      `SELECT s.npm, m.nama AS nama_mahasiswa, m.sks, s.program_studi_id,
-              ps.nama AS program_studi_nama, s.judul AS judul_skripsi,
-              s.pembimbing1_nidn, d1.nama AS pembimbing1_nama,
-              s.pembimbing2_nidn, d2.nama AS pembimbing2_nama,
-              COALESCE(psd.ujian_ke, 0) AS ujian_ke,
-              m.tempat_lahir, m.tanggal_lahir, m.ipk
-       FROM skripsi s
-       JOIN mahasiswa m ON m.npm = s.npm
-       JOIN program_studi ps ON ps.id = s.program_studi_id
-       LEFT JOIN dosen d1 ON d1.nidn = s.pembimbing1_nidn
-       LEFT JOIN dosen d2 ON d2.nidn = s.pembimbing2_nidn
-       LEFT JOIN pengajuan_sidang psd ON psd.skripsi_id = s.id
-         AND psd.status NOT IN ('REJECTED')
-       WHERE s.id = ?
-       ORDER BY psd.id DESC LIMIT 1`,
-      [skripsiId],
-    );
-
     const tahunMasuk = autoData?.npm
       ? "20" + String(autoData.npm).substring(0, 2)
       : null;
-
-    const sidang = await getActiveSidang(db, skripsiId);
-    let files = [];
-    if (sidang) {
-      const [fileRows] = await db.query(
-        `SELECT id, file_type, file_name, mime_type, source, status, kaprodi_status, kaprodi_verified_at, created_at
-         FROM pengajuan_sidang_files
-         WHERE pengajuan_sidang_id = ? AND file_type IN (?)
-         ORDER BY file_type ASC`,
-        [sidang.id, KAPRODI_FILE_TYPES],
-      );
-      files = fileRows;
-    }
 
     return res.json({
       ok: true,
@@ -1553,10 +1936,15 @@ exports.getKaprodi = async (req, res, next) => {
               pembimbing2_nidn: autoData.pembimbing2_nidn,
               pembimbing2_nama: autoData.pembimbing2_nama,
               tahun_masuk: tahunMasuk,
-              ujian_ke: autoData.ujian_ke,
+              ujian_ke: activeSidangForGet.ujian_ke ?? null,
             }
           : null,
         files,
+        jenis: activeSidangForGet.jenis,
+        currentJenis,
+        pengujiRule,
+        skripsiRegistrationBlock,
+        periodRequired: isSidangPeriodRequired(activeSidangForGet),
       },
     });
   } catch (err) {
@@ -1578,12 +1966,25 @@ exports.updateKaprodi = async (req, res, next) => {
       return res.status(400).json({ ok: false, message: "Invalid skripsiId" });
     }
 
+    const npm = await getStudentNpm(req.user.id);
+    if (!(await isSkripsiOwnedBy(db, skripsiId, npm))) {
+      return res.status(403).json({ ok: false, message: "Forbidden" });
+    }
+
     const activeSidangForUpdate = await getActiveSidang(db, skripsiId);
     if (!activeSidangForUpdate) {
       return res.status(404).json({
         ok: false,
         message: "Pengajuan Sidang tidak ditemukan",
       });
+    }
+    const registrationBlock = await getSkripsiRegistrationBlock(
+      db,
+      skripsiId,
+      activeSidangForUpdate.jenis,
+    );
+    if (registrationBlock) {
+      return res.status(409).json({ ok: false, message: registrationBlock });
     }
     const [[kaprodi]] = await db.query(
       `SELECT * FROM pengajuan_sidang_kaprodi WHERE pengajuan_sidang_id = ? LIMIT 1`,
@@ -1615,11 +2016,26 @@ exports.updateKaprodi = async (req, res, next) => {
       penguji2Nidn,
     } = req.body ?? {};
 
+    const pengujiRule = await getPengujiRule(
+      db,
+      skripsiId,
+      activeSidangForUpdate.jenis,
+    );
+    const hasValue = (v) => v !== undefined && v !== null && String(v).trim() !== "";
+    if (!pengujiRule.studentPicks && (hasValue(penguji1Nidn) || hasValue(penguji2Nidn))) {
+      return res
+        .status(400)
+        .json({ ok: false, message: PENGUJI_BY_KAPRODI_MESSAGE });
+    }
+    if (!pengujiRule.hasPenguji2 && hasValue(penguji2Nidn)) {
+      return res.status(400).json({ ok: false, message: SINGLE_PENGUJI_MESSAGE });
+    }
+
     const setClauses = [];
     const params = [];
 
     if (tempatLahir !== undefined) {
-      const tempatLahirVal = String(tempatLahir).trim();
+      const tempatLahirVal = textOrNull(tempatLahir) ?? "";
       if (tempatLahirVal.length > 100) {
         return res.status(400).json({
           ok: false,
@@ -1639,7 +2055,7 @@ exports.updateKaprodi = async (req, res, next) => {
       params.push(tglLahirVal);
     }
     if (alamat !== undefined) {
-      const alamatVal = String(alamat).trim();
+      const alamatVal = textOrNull(alamat) ?? "";
       if (alamatVal.length > 500) {
         return res.status(400).json({
           ok: false,
@@ -1650,7 +2066,7 @@ exports.updateKaprodi = async (req, res, next) => {
       params.push(alamatVal || null);
     }
     if (noHp !== undefined) {
-      const noHpVal = String(noHp).trim();
+      const noHpVal = textOrNull(noHp) ?? "";
       if (noHpVal && !/^08[0-9]{7,13}$/.test(noHpVal)) {
         return res.status(400).json({
           ok: false,
@@ -1661,7 +2077,7 @@ exports.updateKaprodi = async (req, res, next) => {
       params.push(noHpVal || null);
     }
     if (noWa !== undefined) {
-      const noWaVal = String(noWa).trim();
+      const noWaVal = textOrNull(noWa) ?? "";
       if (noWaVal && !/^08[0-9]{7,13}$/.test(noWaVal)) {
         return res.status(400).json({
           ok: false,
@@ -1672,13 +2088,19 @@ exports.updateKaprodi = async (req, res, next) => {
       params.push(noWaVal || null);
     }
     if (statusPernikahan !== undefined) {
+      if (
+        statusPernikahan !== null &&
+        statusPernikahan !== "" &&
+        statusPernikahan !== "Belum Menikah" &&
+        statusPernikahan !== "Sudah Menikah"
+      ) {
+        return res.status(400).json({
+          ok: false,
+          message: "Status pernikahan harus 'Belum Menikah' atau 'Sudah Menikah'",
+        });
+      }
       setClauses.push("status_pernikahan = ?");
-      params.push(
-        statusPernikahan === "Belum Menikah" ||
-          statusPernikahan === "Sudah Menikah"
-          ? statusPernikahan
-          : null,
-      );
+      params.push(statusPernikahan || null);
     }
     if (ipk !== undefined) {
       const ipkError = validateIpk(ipk);
@@ -1727,6 +2149,7 @@ exports.updateKaprodi = async (req, res, next) => {
       const eligibilityError = await getIneligiblePengujiMessage(
         db,
         skripsiRow?.program_studi_id,
+        activeSidangForUpdate.jenis,
         {
           penguji1Nidn:
             penguji1Nidn !== undefined ? effectivePenguji1Nidn : null,
@@ -1746,10 +2169,17 @@ exports.updateKaprodi = async (req, res, next) => {
     }
 
     params.push(kaprodi.id);
-    await db.query(
-      `UPDATE pengajuan_sidang_kaprodi SET ${setClauses.join(", ")}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+    const [updateResult] = await db.query(
+      `UPDATE pengajuan_sidang_kaprodi SET ${setClauses.join(", ")}, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND status IN ('DRAFT','NEED_REVISION')`,
       params,
     );
+    if (updateResult.affectedRows === 0) {
+      return res.status(409).json({
+        ok: false,
+        message: "Form sudah dikirim dan sedang ditinjau Kaprodi.",
+      });
+    }
 
     const [[updated]] = await db.query(
       `SELECT * FROM pengajuan_sidang_kaprodi WHERE id = ? LIMIT 1`,
@@ -1766,8 +2196,186 @@ exports.updateKaprodi = async (req, res, next) => {
   }
 };
 
+// The Skripsi letters generated at Kaprodi submit (the Seminar only has its Surat Permohonan):
+// Lembar Permohonan Ujian, Surat Pernyataan Perbaikan and Kelengkapan, Lembar Usulan Penguji (not for
+// Bisnis Digital, whose penguji Kaprodi assigns), and the Surat Penyelesaian Skripsi regenerated now
+// that alamat and no_hp are known. Renders only; the caller stores them.
+async function buildSkripsiSubmitDocuments(queryable, { skripsiId, npm, kaprodi, pengajuan, pengujiRule }) {
+  const [[docData]] = await queryable.query(
+    `SELECT s.npm, s.program_studi_id, m.nama AS nama_mahasiswa, m.sks,
+            ps.nama AS prodi_nama, f.nama AS fakultas_nama,
+            s.judul AS judul_skripsi,
+            d1.nama AS dospem1_nama,
+            d2.nama AS dospem2_nama,
+            ps.kaprodi_staff_usr_id,
+            COALESCE(staf_kaprodi.nama, d_kaprodi.nama) AS nama_kaprodi,
+            u_mhs.signature_image AS mahasiswa_sig
+     FROM skripsi s
+     JOIN mahasiswa m ON m.npm = s.npm
+     JOIN program_studi ps ON ps.id = s.program_studi_id
+     LEFT JOIN dosen d1 ON d1.nidn = s.pembimbing1_nidn
+     LEFT JOIN dosen d2 ON d2.nidn = s.pembimbing2_nidn
+     LEFT JOIN fakultas f ON f.id = ps.fakultas_id
+     LEFT JOIN staf staf_kaprodi ON staf_kaprodi.usr_id = ps.kaprodi_staff_usr_id
+     LEFT JOIN dosen d_kaprodi ON d_kaprodi.nidn = ps.kaprodi_nidn
+     LEFT JOIN users u_mhs ON u_mhs.npm = s.npm AND u_mhs.is_active = 1
+     WHERE s.id = ? LIMIT 1`,
+    [skripsiId],
+  );
+  const kaprodiSig = docData
+    ? await getStaffSignature(queryable, docData.kaprodi_staff_usr_id)
+    : null;
+  const namaKaprodi = docData?.nama_kaprodi ?? "";
+
+  assertSignatures([
+    { role: "Kaprodi", nama: namaKaprodi, signatureImage: kaprodiSig },
+    {
+      role: "Mahasiswa",
+      nama: docData?.nama_mahasiswa,
+      signatureImage: docData?.mahasiswa_sig,
+    },
+  ]);
+
+  const todayDate = formatTanggal(new Date());
+  const tahunMasuk = docData?.npm ? "20" + String(docData.npm).substring(0, 2) : "";
+  const tglLahirFormatted = kaprodi.tgl_lahir ? formatTanggal(new Date(kaprodi.tgl_lahir)) : "";
+  const ujianCount = pengajuan.ujian_ke ?? 1;
+  const mahasiswa = {
+    nama: docData?.nama_mahasiswa ?? npm,
+    npm: docData?.npm ?? npm,
+    signatureBase64: docData?.mahasiswa_sig ?? null,
+  };
+  const pdf = (fileType, fileName, buffer) => ({
+    fileType,
+    fileName,
+    base64: Buffer.from(buffer).toString("base64"),
+  });
+  const documents = [];
+
+  documents.push(
+    pdf(
+      "LEMBAR_PERMOHONAN_UJIAN",
+      `Lembar_Permohonan_Ujian_${npm}.pdf`,
+      await generatePermohonanUjianSkripsiFTI({
+        tanggal: todayDate,
+        mahasiswa: {
+          ...mahasiswa,
+          tempatTanggalLahir: `${kaprodi.tempat_lahir ?? ""}, ${tglLahirFormatted}`,
+          programStudi: docData?.prodi_nama ?? "",
+          tahunMasuk,
+          alamat: kaprodi.alamat ?? "",
+          noHp: kaprodi.no_hp ?? "",
+          noWa: kaprodi.no_wa ?? "",
+          status: kaprodi.status_pernikahan ?? "",
+          judulSkripsi: docData?.judul_skripsi ?? "",
+          ujianKe: `${ujianCount} (${terbilang(ujianCount)})`,
+          ipk: kaprodi.ipk ?? "",
+          sks: docData?.sks ?? "",
+        },
+        ketuaProgramStudi: { nama: namaKaprodi, signatureBase64: kaprodiSig ?? null },
+      }),
+    ),
+  );
+
+  documents.push(
+    pdf(
+      "SURAT_PERNYATAAN_PERBAIKAN",
+      `Surat_Pernyataan_Perbaikan_${npm}.pdf`,
+      await generatePernyataanPerbaikanSkripsiFTI({
+        mahasiswa: {
+          ...mahasiswa,
+          alamat: kaprodi.alamat ?? "",
+          noHp: kaprodi.no_hp ?? "",
+          judulSkripsi: docData?.judul_skripsi ?? "",
+        },
+        ketuaProgramStudi: {
+          nama: namaKaprodi,
+          programStudi: docData?.prodi_nama ?? "",
+          signatureBase64: kaprodiSig ?? null,
+        },
+      }),
+    ),
+  );
+
+  documents.push(
+    pdf(
+      "SURAT_PERNYATAAN_KELENGKAPAN",
+      `Surat_Pernyataan_Kelengkapan_${npm}.pdf`,
+      await generatePernyataanKelengkapanDanNilaiMatkulFTI({
+        mahasiswa: { ...mahasiswa, programStudi: docData?.prodi_nama ?? "" },
+        tanggal: todayDate,
+      }),
+    ),
+  );
+
+  if (pengujiRule.studentPicks) {
+    documents.push(
+      pdf(
+        "LEMBAR_USULAN_PENGUJI",
+        `Lembar_Usulan_Penguji_${npm}.pdf`,
+        await generateUsulanPengujiFTI({
+          tanggal: todayDate,
+          programStudi: docData?.prodi_nama ?? "",
+          ketuaProgramStudi: { nama: namaKaprodi, signatureBase64: null },
+          mahasiswa: {
+            ...mahasiswa,
+            pembimbingUtama: docData?.dospem1_nama ?? "",
+            pembimbingKedua: docData?.dospem2_nama ?? "",
+            judulSkripsi: docData?.judul_skripsi ?? "",
+          },
+          pilihanPenguji: await buildPilihanPenguji(
+            queryable,
+            docData?.program_studi_id,
+            pengajuan.jenis,
+            { penguji1Nidn: kaprodi.penguji1_nidn, penguji2Nidn: kaprodi.penguji2_nidn },
+          ),
+          disposisi: {
+            pengujiUtama: "",
+            pengujiKedua: "",
+            tanggalUjian: "",
+            waktuUjian: "",
+            tanggalDisposisi: "",
+            signatureBase64: null,
+          },
+        }),
+      ),
+    );
+  }
+
+  const [[skRow]] = await queryable.query(
+    `SELECT psk.id FROM pengajuan_sk_penelitian psk
+     WHERE psk.outline_id = (SELECT outline_id FROM skripsi WHERE id = ? LIMIT 1)
+     LIMIT 1`,
+    [skripsiId],
+  );
+  const penyelesaian = skRow
+    ? {
+        skPenelitianId: skRow.id,
+        ...pdf(
+          "SURAT_PERNYATAAN_PENYELESAIAN",
+          `Surat_Penyelesaian_Skripsi_${npm}.pdf`,
+          await generatePernyataanPenyelesaianSkripsiFTI({
+            mahasiswa: {
+              ...mahasiswa,
+              alamat: kaprodi.alamat ?? "",
+              noHp: kaprodi.no_hp ?? "",
+              judulSkripsi: docData?.judul_skripsi ?? "",
+            },
+            ketuaProgramStudi: {
+              nama: namaKaprodi,
+              programStudi: docData?.prodi_nama ?? "",
+              signatureBase64: kaprodiSig ?? null,
+            },
+          }),
+        ),
+      }
+    : null;
+
+  return { documents, penyelesaian };
+}
+
 exports.submitKaprodi = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (req.user.userType !== "STUDENT") {
@@ -1788,28 +2396,30 @@ exports.submitKaprodi = async (req, res, next) => {
         .status(400)
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
+    if (!(await isSkripsiOwnedBy(db, skripsiId, npm))) {
+      return res.status(403).json({ ok: false, message: "Forbidden" });
+    }
 
-    await conn.beginTransaction();
-    txStarted = true;
-
-    const activeSidangForSubmit = await getActiveSidang(conn, skripsiId);
-    const [[kaprodi]] = activeSidangForSubmit
-      ? await conn.query(
-          `SELECT * FROM pengajuan_sidang_kaprodi WHERE pengajuan_sidang_id = ? LIMIT 1 FOR UPDATE`,
-          [activeSidangForSubmit.id],
+    const jenis = await resolveJenis(db, skripsiId);
+    const pengajuan = await getActivePengajuanSidang(db, skripsiId, jenis);
+    const registrationBlock =
+      pengajuan && (await getSkripsiRegistrationBlock(db, skripsiId, pengajuan.jenis));
+    if (registrationBlock) {
+      return res.status(409).json({ ok: false, message: registrationBlock });
+    }
+    const [[kaprodi]] = pengajuan
+      ? await db.query(
+          `SELECT * FROM pengajuan_sidang_kaprodi WHERE pengajuan_sidang_id = ? LIMIT 1`,
+          [pengajuan.id],
         )
       : [[null]];
     if (!kaprodi) {
-      await conn.rollback();
-      txStarted = false;
       return res.status(404).json({
         ok: false,
         message: "Pengajuan Sidang Kaprodi tidak ditemukan",
       });
     }
     if (kaprodi.status !== "DRAFT" && kaprodi.status !== "NEED_REVISION") {
-      await conn.rollback();
-      txStarted = false;
       return res.status(409).json({
         ok: false,
         message:
@@ -1817,402 +2427,157 @@ exports.submitKaprodi = async (req, res, next) => {
       });
     }
 
+    const isSeminar = pengajuan.jenis === JENIS.SEMINAR_BISNIS_DIGITAL;
     const missingFields = [];
     if (!kaprodi.tempat_lahir) missingFields.push("tempatLahir");
     if (!kaprodi.tgl_lahir) missingFields.push("tglLahir");
     if (!kaprodi.alamat) missingFields.push("alamat");
     if (!kaprodi.no_hp) missingFields.push("noHp");
     if (!kaprodi.no_wa) missingFields.push("noWa");
-    if (kaprodi.ipk == null) missingFields.push("ipk");
-    if (!kaprodi.penguji1_nidn) missingFields.push("penguji1Nidn");
-    if (!kaprodi.penguji2_nidn) missingFields.push("penguji2Nidn");
-    if (!kaprodi.status_pernikahan) missingFields.push("statusPernikahan");
+    if (!isSeminar && kaprodi.ipk == null) missingFields.push("ipk");
+    const pengujiRule = await getPengujiRule(db, skripsiId, pengajuan.jenis);
+    if (pengujiRule.studentPicks) {
+      if (!kaprodi.penguji1_nidn) missingFields.push("penguji1Nidn");
+      if (pengujiRule.hasPenguji2 && !kaprodi.penguji2_nidn) {
+        missingFields.push("penguji2Nidn");
+      }
+    }
+    if (!isSeminar && !kaprodi.status_pernikahan) {
+      missingFields.push("statusPernikahan");
+    }
     if (missingFields.length > 0) {
-      await conn.rollback();
-      txStarted = false;
       return res.status(400).json({
         ok: false,
         message: `Field berikut belum diisi: ${missingFields.join(", ")}`,
       });
     }
-    if (!kaprodi.semua_mk_lulus) {
-      await conn.rollback();
-      txStarted = false;
+    if (!isSeminar && !kaprodi.semua_mk_lulus) {
       return res.status(400).json({
         ok: false,
         message: "Konfirmasi seluruh mata kuliah sudah lulus harus dicentang",
       });
     }
 
-    const [[skripsiProdiRow]] = await conn.query(
+    const [uploadedKaprodiFiles] = await db.query(
+      `SELECT file_type FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ?`,
+      [pengajuan.id],
+    );
+    const uploadedKaprodiTypes = new Set(uploadedKaprodiFiles.map((f) => f.file_type));
+    const missingKaprodiFiles = (
+      isSeminar ? SEMINAR_KAPRODI_FILE_TYPES : KAPRODI_REQUIRED_FILE_TYPES
+    ).filter((t) => !uploadedKaprodiTypes.has(t));
+    if (missingKaprodiFiles.length > 0) {
+      return res.status(400).json({
+        ok: false,
+        message: `File berikut belum diunggah: ${missingKaprodiFiles
+          .map((t) => FILE_LABELS[t] ?? t)
+          .join(", ")}`,
+      });
+    }
+
+    const [[skripsiProdiRow]] = await db.query(
       `SELECT program_studi_id FROM skripsi WHERE id = ? LIMIT 1`,
       [skripsiId],
     );
+    const programStudiId = skripsiProdiRow?.program_studi_id;
     const submitEligibilityError = await getIneligiblePengujiMessage(
-      conn,
-      skripsiProdiRow?.program_studi_id,
+      db,
+      programStudiId,
+      pengajuan.jenis,
       {
         penguji1Nidn: kaprodi.penguji1_nidn,
         penguji2Nidn: kaprodi.penguji2_nidn,
       },
     );
     if (submitEligibilityError) {
-      await conn.rollback();
-      txStarted = false;
       return res
         .status(400)
         .json({ ok: false, message: submitEligibilityError });
     }
 
-    const { period: openPeriod } = await attachOpenSidangPeriodIfMissing(
-      conn,
-      activeSidangForSubmit,
-    );
-    if (
-      Number(activeSidangForSubmit.ujian_ke) === 1 &&
-      activeSidangForSubmit.sidang_submission_period_id == null &&
-      !openPeriod
-    ) {
-      await conn.rollback();
-      txStarted = false;
+    // An original pengajuan auto-created before any period opened takes the period open now.
+    const needsPeriod = isSidangPeriodRequired(pengajuan);
+    const openPeriod = needsPeriod ? await getSidangOpenPeriod(pengajuan.jenis) : null;
+    if (needsPeriod && !openPeriod) {
       return res.status(409).json({
         ok: false,
         message: "Tidak ada periode pengajuan sidang yang sedang dibuka.",
       });
     }
 
-    await conn.query(
-      `UPDATE pengajuan_sidang_kaprodi
-       SET status = 'SUBMITTED', submitted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?`,
+    const { documents, penyelesaian } = isSeminar
+      ? { documents: [await buildPermohonanSeminar(db, skripsiId, kaprodi)], penyelesaian: null }
+      : await buildSkripsiSubmitDocuments(db, { skripsiId, npm, kaprodi, pengajuan, pengujiRule });
+
+    conn = await db.getConnection();
+    await conn.beginTransaction();
+    txStarted = true;
+
+    const [[locked]] = await conn.query(
+      `SELECT * FROM pengajuan_sidang_kaprodi WHERE id = ? FOR UPDATE`,
       [kaprodi.id],
     );
+    if (
+      rowFingerprint(locked, KAPRODI_FORM_FIELDS) !==
+      rowFingerprint(kaprodi, KAPRODI_FORM_FIELDS)
+    ) {
+      await conn.rollback();
+      txStarted = false;
+      return res.status(409).json({ ok: false, message: CHANGED_WHILE_PROCESSING_MESSAGE });
+    }
 
-    // Generate LEMBAR_PERMOHONAN_UJIAN
-    const [[docData]] = await conn.query(
-      `SELECT s.npm, m.nama AS nama_mahasiswa, m.sks,
-              ps.nama AS prodi_nama, f.nama AS fakultas_nama,
-              s.judul AS judul_skripsi,
-              d1.nama AS dospem1_nama,
-              d2.nama AS dospem2_nama,
-              md_kaprodi.dsnTtd AS kaprodi_sig,
-              COALESCE(staf_kaprodi.nama, d_kaprodi.nama) AS nama_kaprodi,
-              u_mhs.signature_image AS mahasiswa_sig
-       FROM skripsi s
-       JOIN mahasiswa m ON m.npm = s.npm
-       JOIN program_studi ps ON ps.id = s.program_studi_id
-       LEFT JOIN dosen d1 ON d1.nidn = s.pembimbing1_nidn
-       LEFT JOIN dosen d2 ON d2.nidn = s.pembimbing2_nidn
-       LEFT JOIN fakultas f ON f.id = ps.fakultas_id
-       LEFT JOIN staf staf_kaprodi ON staf_kaprodi.usr_id = ps.kaprodi_staff_usr_id
-       LEFT JOIN dosen d_kaprodi ON d_kaprodi.nidn = ps.kaprodi_nidn
-       LEFT JOIN widya_miko.c_useradm cua_kaprodi ON cua_kaprodi.usrId = ps.kaprodi_staff_usr_id
-       LEFT JOIN widya_miko.m_dosen md_kaprodi ON md_kaprodi.dsnNama = cua_kaprodi.usrNama
-       LEFT JOIN users u_mhs ON u_mhs.npm = s.npm AND u_mhs.is_active = 1
-       WHERE s.id = ? LIMIT 1`,
-      [skripsiId],
-    );
-
-    const todayDate = formatTanggal(new Date());
-    const tahunMasuk = docData?.npm
-      ? "20" + String(docData.npm).substring(0, 2)
-      : "";
-    const tglLahirFormatted = kaprodi.tgl_lahir
-      ? formatTanggal(new Date(kaprodi.tgl_lahir))
-      : "";
-    const ttl = `${kaprodi.tempat_lahir ?? ""}, ${tglLahirFormatted}`;
-    const ujianCount = activeSidangForSubmit?.ujian_ke ?? 1;
-    const ujianCountString = terbilang(ujianCount);
-    const namaKaprodi = docData?.nama_kaprodi ?? "";
-
-    assertSignatures([
-      {
-        role: "Kaprodi",
-        nama: namaKaprodi,
-        signatureImage: docData?.kaprodi_sig,
-      },
-      {
-        role: "Mahasiswa",
-        nama: docData?.nama_mahasiswa,
-        signatureImage: docData?.mahasiswa_sig,
-      },
-    ]);
-
-    const dataPermohonanUjianSkripsiFTI = {
-      tanggal: todayDate,
-      mahasiswa: {
-        nama: docData?.nama_mahasiswa ?? npm,
-        npm: docData?.npm ?? npm,
-        tempatTanggalLahir: ttl,
-        programStudi: docData?.prodi_nama ?? "",
-        tahunMasuk,
-        alamat: kaprodi.alamat ?? "",
-        noHp: kaprodi.no_hp ?? "",
-        noWa: kaprodi.no_wa ?? "",
-        status: kaprodi.status_pernikahan ?? "",
-        judulSkripsi: docData?.judul_skripsi ?? "",
-        ujianKe: `${ujianCount} (${ujianCountString})`,
-        ipk: kaprodi.ipk ?? "",
-        sks: docData?.sks ?? "",
-        signatureBase64: docData?.mahasiswa_sig ?? null,
-      },
-      ketuaProgramStudi: {
-        nama: namaKaprodi,
-        signatureBase64: docData?.kaprodi_sig ?? null,
-      },
-    };
-    const lembarBuffer = await generatePermohonanUjianSkripsiFTI(
-      dataPermohonanUjianSkripsiFTI,
-    );
-    const lembarBase64 = Buffer.from(lembarBuffer).toString("base64");
-    const mimeLembarPdf = "application/pdf";
-
-    // Auto-create pengajuan_sidang DRAFT if none exists, then upsert the file
-    let [[existingSidang]] = await conn.query(
-      `SELECT id FROM pengajuan_sidang
-       WHERE skripsi_id = ? AND status NOT IN ('VERIFIED','WAITING_FOR_DISPOSISI','WAITING_FOR_SURAT','COMPLETED','REJECTED')
-       ORDER BY created_at DESC LIMIT 1`,
-      [skripsiId],
-    );
-    if (!existingSidang) {
-      const openPeriodForFallback = await getSidangOpenPeriod();
-      const [ins] = await conn.query(
-        `INSERT INTO pengajuan_sidang (skripsi_id, status, sidang_submission_period_id) VALUES (?, 'DRAFT', ?)`,
-        [skripsiId, openPeriodForFallback?.id ?? null],
-      );
-      existingSidang = { id: ins.insertId };
+    if (needsPeriod) {
+      await attachOpenSidangPeriodIfMissing(conn, pengajuan, openPeriod);
     }
 
     await conn.query(
-      `DELETE FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ? AND file_type = 'LEMBAR_PERMOHONAN_UJIAN'`,
-      [existingSidang.id],
-    );
-    await conn.query(
-      `INSERT INTO pengajuan_sidang_files
-         (pengajuan_sidang_id, file_type, file_name, mime_type, file_content, source, status)
-       VALUES (?, 'LEMBAR_PERMOHONAN_UJIAN', ?, ?, ?, 'SYSTEM', 'VERIFIED')`,
+      `UPDATE pengajuan_sidang_kaprodi
+       SET status = 'SUBMITTED', submitted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP,
+           usulan_penguji1_nidn = ?, usulan_penguji2_nidn = ?
+       WHERE id = ?`,
       [
-        existingSidang.id,
-        `Lembar_Permohonan_Ujian_${npm}.pdf`,
-        mimeLembarPdf,
-        lembarBase64,
+        pengujiRule.studentPicks ? kaprodi.penguji1_nidn : null,
+        pengujiRule.studentPicks && pengujiRule.hasPenguji2 ? kaprodi.penguji2_nidn : null,
+        kaprodi.id,
       ],
     );
 
-    // Generate SURAT_PERNYATAAN_PERBAIKAN
+    for (const doc of documents) {
+      await upsertGeneratedFile(conn, pengajuan.id, doc);
+    }
 
-    const dataPernyataanPerbaikanSkripsiFTI = {
-      mahasiswa: {
-        nama: docData?.nama_mahasiswa ?? npm,
-        npm: docData?.npm ?? npm,
-        alamat: kaprodi.alamat ?? "",
-        noHp: kaprodi.no_hp ?? "",
-        judulSkripsi: docData?.judul_skripsi ?? "",
-        signatureBase64: docData?.mahasiswa_sig ?? null,
-      },
-      ketuaProgramStudi: {
-        nama: namaKaprodi,
-        programStudi: docData?.prodi_nama ?? "",
-        signatureBase64: docData?.kaprodi_sig ?? null,
-      },
-    };
-    const perbaikanBuffer = await generatePernyataanPerbaikanSkripsiFTI(
-      dataPernyataanPerbaikanSkripsiFTI,
-    );
-    const perbaikanBase64 = Buffer.from(perbaikanBuffer).toString("base64");
-    const mimePerbaikanPdf = "application/pdf";
-
-    await conn.query(
-      `DELETE FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ? AND file_type = 'SURAT_PERNYATAAN_PERBAIKAN'`,
-      [existingSidang.id],
-    );
-    await conn.query(
-      `INSERT INTO pengajuan_sidang_files
-         (pengajuan_sidang_id, file_type, file_name, mime_type, file_content, source, status)
-       VALUES (?, 'SURAT_PERNYATAAN_PERBAIKAN', ?, ?, ?, 'SYSTEM', 'VERIFIED')`,
-      [
-        existingSidang.id,
-        `Surat_Pernyataan_Perbaikan_${npm}.pdf`,
-        mimePerbaikanPdf,
-        perbaikanBase64,
-      ],
-    );
-
-    // Generate SURAT_PERNYATAAN_KELENGKAPAN
-
-    const dataPernyataanKelengkapanDanNilaiMatkulFTI = {
-      mahasiswa: {
-        nama: docData?.nama_mahasiswa ?? npm,
-        npm: docData?.npm ?? npm,
-        programStudi: docData?.prodi_nama ?? "",
-        signatureBase64: docData?.mahasiswa_sig ?? null,
-      },
-      tanggal: todayDate,
-    };
-    const kelengkapanBuffer =
-      await generatePernyataanKelengkapanDanNilaiMatkulFTI(
-        dataPernyataanKelengkapanDanNilaiMatkulFTI,
-      );
-    const kelengkapanBase64 = Buffer.from(kelengkapanBuffer).toString("base64");
-    const mimeKelengkapanPdf = "application/pdf";
-
-    await conn.query(
-      `DELETE FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ? AND file_type = 'SURAT_PERNYATAAN_KELENGKAPAN'`,
-      [existingSidang.id],
-    );
-    await conn.query(
-      `INSERT INTO pengajuan_sidang_files
-         (pengajuan_sidang_id, file_type, file_name, mime_type, file_content, source, status)
-       VALUES (?, 'SURAT_PERNYATAAN_KELENGKAPAN', ?, ?, ?, 'SYSTEM', 'VERIFIED')`,
-      [
-        existingSidang.id,
-        `Surat_Pernyataan_Kelengkapan_${npm}.pdf`,
-        mimeKelengkapanPdf,
-        kelengkapanBase64,
-      ],
-    );
-
-    // Generate LEMBAR_USULAN_PENGUJI
-    const [[pg1RowUsulan]] = await conn.query(
-      `SELECT nama FROM dosen WHERE nidn = ? LIMIT 1`,
-      [kaprodi.penguji1_nidn],
-    );
-    const [[pg2RowUsulan]] = await conn.query(
-      `SELECT nama FROM dosen WHERE nidn = ? LIMIT 1`,
-      [kaprodi.penguji2_nidn],
-    );
-
-    const dataUsulanPengujiFTI = {
-      tanggal: todayDate,
-      programStudi: docData?.prodi_nama ?? "",
-      ketuaProgramStudi: {
-        nama: namaKaprodi,
-        signatureBase64: null,
-      },
-      mahasiswa: {
-        nama: docData?.nama_mahasiswa ?? npm,
-        npm: docData?.npm ?? npm,
-        pembimbingUtama: docData?.dospem1_nama ?? "",
-        pembimbingKedua: docData?.dospem2_nama ?? "",
-        judulSkripsi: docData?.judul_skripsi ?? "",
-        signatureBase64: docData?.mahasiswa_sig ?? null,
-      },
-      pilihanPenguji: {
-        utamaNomor: resolvePengujiChoice(pg1RowUsulan?.nama, "utama"),
-        keduaNomor: resolvePengujiChoice(pg2RowUsulan?.nama, "kedua"),
-      },
-      disposisi: {
-        pengujiUtama: "",
-        pengujiKedua: "",
-        tanggalUjian: "",
-        waktuUjian: "",
-        tanggalDisposisi: "",
-        signatureBase64: null,
-      },
-    };
-    const usulanBuffer = await generateUsulanPengujiFTI(dataUsulanPengujiFTI);
-    const usulanBase64 = Buffer.from(usulanBuffer).toString("base64");
-    const mimeUsulanPdf = "application/pdf";
-
-    await conn.query(
-      `DELETE FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ? AND file_type = 'LEMBAR_USULAN_PENGUJI'`,
-      [existingSidang.id],
-    );
-    await conn.query(
-      `INSERT INTO pengajuan_sidang_files
-         (pengajuan_sidang_id, file_type, file_name, mime_type, file_content, source, status)
-       VALUES (?, 'LEMBAR_USULAN_PENGUJI', ?, ?, ?, 'SYSTEM', 'VERIFIED')`,
-      [
-        existingSidang.id,
-        `Lembar_Usulan_Penguji_${npm}.pdf`,
-        mimeUsulanPdf,
-        usulanBase64,
-      ],
-    );
-
-    // Regenerate SURAT_PENYELESAIAN_SKRIPSI now that alamat and no_hp are available
-    const [[skRow]] = await conn.query(
-      `SELECT psk.id FROM pengajuan_sk_penelitian psk
-       WHERE psk.outline_id = (SELECT outline_id FROM skripsi WHERE id = ? LIMIT 1)
-       LIMIT 1`,
-      [skripsiId],
-    );
-    if (skRow) {
-
-      const dataPernyataanPenyelesaianSkripsiFTI = {
-        mahasiswa: {
-          nama: docData?.nama_mahasiswa ?? npm,
-          npm: docData?.npm ?? npm,
-          alamat: kaprodi.alamat ?? "",
-          noHp: kaprodi.no_hp ?? "",
-          judulSkripsi: docData?.judul_skripsi ?? "",
-          signatureBase64: docData?.mahasiswa_sig ?? null,
-        },
-        ketuaProgramStudi: {
-          nama: namaKaprodi,
-          programStudi: docData?.prodi_nama ?? "",
-          signatureBase64: docData?.kaprodi_sig ?? null,
-        },
-      };
-      const penyelesaianBuffer = await generatePernyataanPenyelesaianSkripsiFTI(
-        dataPernyataanPenyelesaianSkripsiFTI,
-      );
-      const penyelesaianBase64 =
-        Buffer.from(penyelesaianBuffer).toString("base64");
-      const penyelesaianFileName = `Surat_Penyelesaian_Skripsi_${npm}.pdf`;
-      const mimePenyelesaianPdf = "application/pdf";
-
+    if (penyelesaian) {
       await conn.query(
         `DELETE FROM pengajuan_sk_penelitian_files WHERE pengajuan_sk_penelitian_id = ? AND file_type = 'SURAT_PENYELESAIAN_SKRIPSI'`,
-        [skRow.id],
+        [penyelesaian.skPenelitianId],
       );
       await conn.query(
         `INSERT INTO pengajuan_sk_penelitian_files
            (pengajuan_sk_penelitian_id, file_type, file_name, mime_type, file_content, source, status)
-         VALUES (?, 'SURAT_PENYELESAIAN_SKRIPSI', ?, ?, ?, 'GENERATED', 'VERIFIED')`,
-        [
-          skRow.id,
-          penyelesaianFileName,
-          mimePenyelesaianPdf,
-          penyelesaianBase64,
-        ],
+         VALUES (?, 'SURAT_PENYELESAIAN_SKRIPSI', ?, 'application/pdf', ?, 'GENERATED', 'VERIFIED')`,
+        [penyelesaian.skPenelitianId, penyelesaian.fileName, penyelesaian.base64],
       );
       // Also update the copy already attached to pengajuan_sidang_files
       await conn.query(
         `UPDATE pengajuan_sidang_files
-         SET file_content = ?, file_name = ?, mime_type = ?, updated_at = CURRENT_TIMESTAMP
+         SET file_content = ?, file_name = ?, mime_type = 'application/pdf', updated_at = CURRENT_TIMESTAMP
          WHERE pengajuan_sidang_id = ? AND file_type = 'SURAT_PERNYATAAN_PENYELESAIAN'`,
-        [
-          penyelesaianBase64,
-          penyelesaianFileName,
-          mimePenyelesaianPdf,
-          existingSidang.id,
-        ],
+        [penyelesaian.base64, penyelesaian.fileName, pengajuan.id],
       );
     }
 
     const [[mahasiswaRow]] = await conn.query(
-      `SELECT m.nama, m.program_studi_id FROM mahasiswa m WHERE m.npm = ? LIMIT 1`,
+      `SELECT m.nama FROM mahasiswa m WHERE m.npm = ? LIMIT 1`,
       [npm],
     );
     const namaMahasiswa = mahasiswaRow?.nama ?? npm;
-    const programStudiId = mahasiswaRow?.program_studi_id;
-
     if (programStudiId) {
-      const [kaprodiUsers] = await conn.query(
-        `SELECT u.id FROM users u
-         INNER JOIN user_roles ur ON ur.user_id = u.id
-         INNER JOIN roles r ON r.id = ur.role_id
-         INNER JOIN program_studi ps ON COALESCE(ps.kaprodi_nidn, ps.kaprodi_staff_usr_id) = COALESCE(u.nidn, u.staff_usr_id)
-         WHERE r.code = 'KAPRODI' AND ps.id = ? AND u.is_active = 1`,
-        [programStudiId],
-      );
-      for (const ku of kaprodiUsers) {
+      for (const kaprodiUserId of await getKaprodiUserIds(conn, programStudiId)) {
         await insertNotification(
           conn,
-          ku.id,
+          kaprodiUserId,
           "SIDANG_KAPRODI_SUBMITTED",
-          `Mahasiswa ${namaMahasiswa} mengajukan permohonan sidang skripsi`,
+          `Mahasiswa ${namaMahasiswa} mengajukan permohonan ${kegiatanLabel(pengajuan.jenis).toLowerCase()}`,
           "/kaprodi/pengajuan-sidang",
         );
       }
@@ -2231,7 +2596,7 @@ exports.submitKaprodi = async (req, res, next) => {
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    conn?.release();
   }
 };
 
@@ -2273,11 +2638,11 @@ exports.reviewFileKaprodi = async (req, res, next) => {
         .json({ ok: false, message: "Data dosen tidak valid" });
     }
     const kaprodiProgramStudiIds = await getKaprodiProgramStudiIds(staffUsrId);
+    const sidang = await getActiveSidang(db, skripsiId);
 
     await conn.beginTransaction();
     txStarted = true;
 
-    const sidang = await getActiveSidang(conn, skripsiId);
     if (!sidang) {
       await conn.rollback();
       txStarted = false;
@@ -2374,19 +2739,16 @@ exports.reviewKaprodi = async (req, res, next) => {
       return res.status(400).json({ ok: false, message: "Invalid skripsiId" });
     }
 
+    // No reject (decided 2026-11-12): a rejected Kaprodi form could neither be edited nor resubmitted.
     const { action, catatanKaprodi } = req.body ?? {};
-    if (
-      action !== "VALID" &&
-      action !== "NEED_REVISION" &&
-      action !== "REJECTED"
-    ) {
+    if (action !== "VALID" && action !== "NEED_REVISION") {
       return res.status(400).json({
         ok: false,
-        message: "action harus 'VALID', 'NEED_REVISION', atau 'REJECTED'",
+        message: "action harus 'VALID' atau 'NEED_REVISION'",
       });
     }
     if (
-      (action === "NEED_REVISION" || action === "REJECTED") &&
+      action === "NEED_REVISION" &&
       (!catatanKaprodi || !String(catatanKaprodi).trim())
     ) {
       return res
@@ -2401,11 +2763,18 @@ exports.reviewKaprodi = async (req, res, next) => {
         .json({ ok: false, message: "Data dosen tidak valid" });
     }
     const kaprodiProgramStudiIds = await getKaprodiProgramStudiIds(staffUsrId);
+    const activeSidangForReview = await getActiveSidang(db, skripsiId);
 
     await conn.beginTransaction();
     txStarted = true;
 
-    const activeSidangForReview = await getActiveSidang(conn, skripsiId);
+    // Same lock order as uploadFiles: pengajuan_sidang first, then the Kaprodi row.
+    if (activeSidangForReview) {
+      await conn.query(`SELECT id FROM pengajuan_sidang WHERE id = ? FOR UPDATE`, [
+        activeSidangForReview.id,
+      ]);
+    }
+
     const [[kaprodi]] = activeSidangForReview
       ? await conn.query(
           `SELECT psk.*, s.program_studi_id
@@ -2453,10 +2822,14 @@ exports.reviewKaprodi = async (req, res, next) => {
           .status(409)
           .json({ ok: false, message: "Belum ada Pengajuan Sidang terkait" });
       }
+      const kaprodiRequiredFileTypes =
+        activeSidangForReview.jenis === JENIS.SEMINAR_BISNIS_DIGITAL
+          ? SEMINAR_KAPRODI_FILE_TYPES
+          : KAPRODI_REQUIRED_FILE_TYPES;
       const [fileRows] = await conn.query(
         `SELECT file_type, kaprodi_status, kaprodi_verified_at FROM pengajuan_sidang_files
          WHERE pengajuan_sidang_id = ? AND file_type IN (?)`,
-        [sidang.id, KAPRODI_REQUIRED_FILE_TYPES],
+        [sidang.id, kaprodiRequiredFileTypes],
       );
       const verifiedSet = new Set(
         fileRows
@@ -2465,7 +2838,7 @@ exports.reviewKaprodi = async (req, res, next) => {
           )
           .map((r) => r.file_type),
       );
-      const unverifiedFiles = KAPRODI_REQUIRED_FILE_TYPES.filter(
+      const unverifiedFiles = kaprodiRequiredFileTypes.filter(
         (t) => !verifiedSet.has(t),
       );
       if (unverifiedFiles.length > 0) {
@@ -2480,6 +2853,7 @@ exports.reviewKaprodi = async (req, res, next) => {
       const reviewEligibilityError = await getIneligiblePengujiMessage(
         conn,
         kaprodi.program_studi_id,
+        activeSidangForReview.jenis,
         {
           penguji1Nidn: kaprodi.penguji1_nidn,
           penguji2Nidn: kaprodi.penguji2_nidn,
@@ -2494,7 +2868,7 @@ exports.reviewKaprodi = async (req, res, next) => {
       }
     }
 
-    const newStatus = action === "VALID" ? "VALID" : action;
+    const newStatus = action;
 
     await conn.query(
       `UPDATE pengajuan_sidang_kaprodi
@@ -2512,31 +2886,23 @@ exports.reviewKaprodi = async (req, res, next) => {
       ],
     );
 
-    const [[studentRow]] = await conn.query(
-      `SELECT u.id FROM users u JOIN skripsi s ON s.npm = u.npm
-       WHERE s.id = ? AND u.is_active = 1 LIMIT 1`,
-      [skripsiId],
-    );
-
-    if (studentRow) {
+    const studentUserId = await getStudentUserId(conn, skripsiId);
+    if (studentUserId) {
+      const kegiatan = kegiatanLabel(activeSidangForReview.jenis);
       const notifMap = {
         VALID: [
           "SIDANG_KAPRODI_VALID",
-          "Pengajuan sidang Anda telah disetujui oleh Kaprodi",
+          `Pengajuan ${kegiatan} Anda telah disetujui oleh Kaprodi`,
         ],
         NEED_REVISION: [
           "SIDANG_KAPRODI_NEED_REVISION",
-          "Kaprodi meminta revisi pada pengajuan sidang Anda",
-        ],
-        REJECTED: [
-          "SIDANG_KAPRODI_REJECTED",
-          "Pengajuan sidang Anda ditolak oleh Kaprodi",
+          `Kaprodi meminta revisi pada pengajuan ${kegiatan} Anda`,
         ],
       };
       const [notifType, notifMsg] = notifMap[action];
       await insertNotification(
         conn,
-        studentRow.id,
+        studentUserId,
         notifType,
         notifMsg,
         "/student/pengajuan-sidang",
@@ -2549,7 +2915,6 @@ exports.reviewKaprodi = async (req, res, next) => {
     const msgMap = {
       VALID: "disetujui",
       NEED_REVISION: "dikembalikan untuk revisi",
-      REJECTED: "ditolak",
     };
     return res.json({
       ok: true,
@@ -2617,6 +2982,11 @@ exports.listKaprodiSubmissions = async (req, res, next) => {
       conditions.push("ssp.periode_akademik = ?");
       params.push(periodeAkademik);
     }
+    // Optional ?jenis=SKRIPSI|SEMINAR_BISNIS_DIGITAL; omitted lists both.
+    if (["SKRIPSI", "SEMINAR_BISNIS_DIGITAL"].includes(req.query?.jenis)) {
+      conditions.push("pengajuan_sidang.jenis = ?");
+      params.push(req.query.jenis);
+    }
     if (q) {
       const searchValue = `%${q}%`;
       conditions.push("(m.nama LIKE ? OR s.npm LIKE ? OR s.judul LIKE ?)");
@@ -2639,6 +3009,7 @@ exports.listKaprodiSubmissions = async (req, res, next) => {
       `SELECT
          psk.id,
          pengajuan_sidang.skripsi_id,
+         pengajuan_sidang.jenis,
          psk.status,
          psk.catatan_kaprodi,
          psk.submitted_at,
@@ -2648,7 +3019,7 @@ exports.listKaprodiSubmissions = async (req, res, next) => {
          m.nama AS nama_mahasiswa,
          s.program_studi_id,
          ps.nama AS program_studi_nama,
-         s.judul AS judul_skripsi,
+         COALESCE(lanjutan.judul_seminar, s.judul) AS judul_skripsi,
          pengajuan_sidang.ujian_ke,
          pengajuan_sidang.sidang_submission_period_id AS submission_period_id,
          ssp.tahun_akademik AS period_tahun_akademik,
@@ -2659,6 +3030,8 @@ exports.listKaprodiSubmissions = async (req, res, next) => {
        JOIN mahasiswa m ON m.npm = s.npm
        JOIN program_studi ps ON ps.id = s.program_studi_id
        LEFT JOIN sidang_submission_period ssp ON ssp.id = pengajuan_sidang.sidang_submission_period_id
+       LEFT JOIN sidang sd ON sd.pengajuan_sidang_id = pengajuan_sidang.id
+       LEFT JOIN pengajuan_sk_skripsi_lanjutan lanjutan ON lanjutan.seminar_sidang_id = sd.id
        WHERE ${conditions.join(" AND ")}
        ORDER BY psk.submitted_at DESC${pagination.enabled ? " LIMIT ? OFFSET ?" : ""}`,
       pagination.enabled
@@ -2672,6 +3045,49 @@ exports.listKaprodiSubmissions = async (req, res, next) => {
     next(err);
   }
 };
+
+// The disposisi is filled in once Sekretariat has verified the pengajuan and stays editable only
+// until it is sent: after that the Lembar Usulan Penguji / Surat Permohonan Seminar carry its values,
+// so a later change would no longer match them.
+const DISPOSISI_PENGAJUAN_STATUSES = ["VERIFIED", "WAITING_FOR_DISPOSISI"];
+
+async function loadDisposisiTarget(queryable, skripsiId) {
+  const pengajuan = await getActiveSidang(queryable, skripsiId);
+  if (!pengajuan) return { pengajuan: null, kaprodi: null };
+  const [[kaprodi]] = await queryable.query(
+    `SELECT psk.*, s.program_studi_id
+     FROM pengajuan_sidang_kaprodi psk
+     JOIN pengajuan_sidang ps ON ps.id = psk.pengajuan_sidang_id
+     JOIN skripsi s ON s.id = ps.skripsi_id
+     WHERE psk.pengajuan_sidang_id = ? LIMIT 1`,
+    [pengajuan.id],
+  );
+  return { pengajuan, kaprodi: kaprodi ?? null };
+}
+
+// Returns a refusal { status, message }, or null when the disposisi may be edited or sent.
+function disposisiStateError(pengajuan, kaprodi) {
+  if (!kaprodi) {
+    return { status: 404, message: "Pengajuan Sidang Kaprodi tidak ditemukan" };
+  }
+  if (kaprodi.status !== "VALID") {
+    return {
+      status: 409,
+      message:
+        kaprodi.status === "DISPOSISI_SENT" || kaprodi.status === "COMPLETED"
+          ? "Disposisi sudah dikirim dan tidak dapat diubah lagi"
+          : "Disposisi hanya bisa diisi setelah Kaprodi menyetujui pengajuan",
+    };
+  }
+  if (!DISPOSISI_PENGAJUAN_STATUSES.includes(pengajuan.status)) {
+    return {
+      status: 409,
+      message:
+        "Pengajuan Sidang harus berstatus WAITING_FOR_DISPOSISI sebelum mengisi disposisi",
+    };
+  }
+  return null;
+}
 
 exports.updateDisposisi = async (req, res, next) => {
   try {
@@ -2694,17 +3110,7 @@ exports.updateDisposisi = async (req, res, next) => {
     }
     const kaprodiProgramStudiIds = await getKaprodiProgramStudiIds(staffUsrId);
 
-    const activeSidangForUpdate = await getActiveSidang(db, skripsiId);
-    const [[kaprodi]] = activeSidangForUpdate
-      ? await db.query(
-          `SELECT psk.*, s.program_studi_id
-           FROM pengajuan_sidang_kaprodi psk
-           JOIN pengajuan_sidang ps ON ps.id = psk.pengajuan_sidang_id
-           JOIN skripsi s ON s.id = ps.skripsi_id
-           WHERE psk.pengajuan_sidang_id = ? LIMIT 1`,
-          [activeSidangForUpdate.id],
-        )
-      : [[null]];
+    const { pengajuan, kaprodi } = await loadDisposisiTarget(db, skripsiId);
     if (!kaprodi) {
       return res.status(404).json({
         ok: false,
@@ -2717,35 +3123,64 @@ exports.updateDisposisi = async (req, res, next) => {
         message: "Anda tidak memiliki akses ke pengajuan ini",
       });
     }
-    if (kaprodi.status !== "VALID" && kaprodi.status !== "DISPOSISI_SENT") {
-      return res.status(409).json({
-        ok: false,
-        message:
-          "Disposisi hanya bisa diubah saat status VALID atau DISPOSISI_SENT",
-      });
+    const stateError = disposisiStateError(pengajuan, kaprodi);
+    if (stateError) {
+      return res
+        .status(stateError.status)
+        .json({ ok: false, message: stateError.message });
     }
 
-    const {
-      tanggalSidang,
-      waktuSidang,
-      tempatSidang,
-      tanggalDisposisi,
-      penguji1Nidn,
-      penguji2Nidn,
-    } = req.body ?? {};
+    // tanggal disposisi is set by the server when the disposisi is sent.
+    const { tanggalSidang, waktuSidang, tempatSidang, penguji1Nidn, penguji2Nidn } =
+      req.body ?? {};
 
     const updates = {};
-    if (tanggalSidang !== undefined)
-      updates.tanggal_sidang = tanggalSidang || null;
-    if (waktuSidang !== undefined) updates.waktu_sidang = waktuSidang || null;
-    if (tempatSidang !== undefined)
-      updates.tempat_sidang = tempatSidang ? String(tempatSidang).trim() : null;
-    if (tanggalDisposisi !== undefined)
-      updates.tanggal_disposisi = tanggalDisposisi || null;
+    if (tanggalSidang !== undefined) {
+      const value = tanggalSidang ? String(tanggalSidang).trim() : null;
+      if (value) {
+        const parsed = new Date(`${value}T00:00:00`);
+        if (
+          !TANGGAL_RE.test(value) ||
+          Number.isNaN(parsed.getTime()) ||
+          toIsoDate(parsed) !== value
+        ) {
+          return res
+            .status(400)
+            .json({ ok: false, message: "Tanggal sidang tidak valid (format YYYY-MM-DD)" });
+        }
+        if (isPastTanggal(value)) {
+          return res
+            .status(400)
+            .json({ ok: false, message: "Tanggal sidang tidak boleh sebelum hari ini" });
+        }
+      }
+      updates.tanggal_sidang = value;
+    }
+    if (waktuSidang !== undefined) {
+      const value = waktuSidang ? String(waktuSidang).trim() : null;
+      if (value && !WAKTU_RE.test(value)) {
+        return res
+          .status(400)
+          .json({ ok: false, message: "Waktu sidang tidak valid (format HH:MM)" });
+      }
+      updates.waktu_sidang = value;
+    }
+    if (tempatSidang !== undefined) {
+      const value = tempatSidang ? String(tempatSidang).trim() : "";
+      if (value.length > 255) {
+        return res
+          .status(400)
+          .json({ ok: false, message: "Tempat sidang maksimal 255 karakter" });
+      }
+      updates.tempat_sidang = value || null;
+    }
     if (penguji1Nidn !== undefined)
       updates.penguji1_nidn = penguji1Nidn ? String(penguji1Nidn).trim() : null;
     if (penguji2Nidn !== undefined)
       updates.penguji2_nidn = penguji2Nidn ? String(penguji2Nidn).trim() : null;
+    if (updates.penguji2_nidn && pengajuan.jenis === JENIS.SEMINAR_BISNIS_DIGITAL) {
+      return res.status(400).json({ ok: false, message: SINGLE_PENGUJI_MESSAGE });
+    }
 
     if (Object.keys(updates).length === 0) {
       return res
@@ -2756,6 +3191,7 @@ exports.updateDisposisi = async (req, res, next) => {
     const disposisiEligibilityError = await getIneligiblePengujiMessage(
       db,
       kaprodi.program_studi_id,
+      pengajuan.jenis,
       {
         penguji1Nidn: updates.penguji1_nidn,
         penguji2Nidn: updates.penguji2_nidn,
@@ -2770,12 +3206,18 @@ exports.updateDisposisi = async (req, res, next) => {
     const setClauses = Object.keys(updates)
       .map((k) => `${k} = ?`)
       .join(", ");
-    const setValues = Object.values(updates);
-
-    await db.query(
-      `UPDATE pengajuan_sidang_kaprodi SET ${setClauses}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-      [...setValues, kaprodi.id],
+    // Conditional on VALID, so a disposisi sent meanwhile is not overwritten.
+    const [result] = await db.query(
+      `UPDATE pengajuan_sidang_kaprodi SET ${setClauses}, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND status = 'VALID'`,
+      [...Object.values(updates), kaprodi.id],
     );
+    if (result.affectedRows === 0) {
+      return res.status(409).json({
+        ok: false,
+        message: "Disposisi sudah dikirim dan tidak dapat diubah lagi",
+      });
+    }
 
     return res.json({ ok: true, message: "Data disposisi disimpan" });
   } catch (err) {
@@ -2784,7 +3226,7 @@ exports.updateDisposisi = async (req, res, next) => {
 };
 
 exports.submitDisposisi = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (!req.user.hasRole("KAPRODI")) {
@@ -2806,101 +3248,93 @@ exports.submitDisposisi = async (req, res, next) => {
     }
     const kaprodiProgramStudiIds = await getKaprodiProgramStudiIds(staffUsrId);
 
-    await conn.beginTransaction();
-    txStarted = true;
-
-    const activeSidangForDisposisi = await getActiveSidang(conn, skripsiId);
-    const [[kaprodi]] = activeSidangForDisposisi
-      ? await conn.query(
-          `SELECT psk.*, s.program_studi_id
-           FROM pengajuan_sidang_kaprodi psk
-           JOIN pengajuan_sidang ps ON ps.id = psk.pengajuan_sidang_id
-           JOIN skripsi s ON s.id = ps.skripsi_id
-           WHERE psk.pengajuan_sidang_id = ? LIMIT 1 FOR UPDATE`,
-          [activeSidangForDisposisi.id],
-        )
-      : [[null]];
+    const { pengajuan, kaprodi } = await loadDisposisiTarget(db, skripsiId);
     if (!kaprodi) {
-      await conn.rollback();
-      txStarted = false;
       return res.status(404).json({
         ok: false,
         message: "Pengajuan Sidang Kaprodi tidak ditemukan",
       });
     }
     if (!kaprodiProgramStudiIds.includes(Number(kaprodi.program_studi_id))) {
-      await conn.rollback();
-      txStarted = false;
       return res.status(403).json({
         ok: false,
         message: "Anda tidak memiliki akses ke pengajuan ini",
       });
     }
-    if (kaprodi.status !== "VALID" && kaprodi.status !== "DISPOSISI_SENT") {
-      await conn.rollback();
-      txStarted = false;
-      return res.status(409).json({
-        ok: false,
-        message:
-          "Disposisi hanya bisa disubmit saat status VALID atau DISPOSISI_SENT",
-      });
+    const stateError = disposisiStateError(pengajuan, kaprodi);
+    if (stateError) {
+      return res
+        .status(stateError.status)
+        .json({ ok: false, message: stateError.message });
     }
 
     const missingDisposisi = [];
     if (!kaprodi.tanggal_sidang) missingDisposisi.push("tanggalSidang");
     if (!kaprodi.waktu_sidang) missingDisposisi.push("waktuSidang");
     if (!kaprodi.tempat_sidang) missingDisposisi.push("tempatSidang");
-    if (!kaprodi.tanggal_disposisi) missingDisposisi.push("tanggalDisposisi");
+    const pengujiRule = await getPengujiRule(db, skripsiId, pengajuan.jenis);
     if (!kaprodi.penguji1_nidn) missingDisposisi.push("penguji1Nidn");
-    if (!kaprodi.penguji2_nidn) missingDisposisi.push("penguji2Nidn");
+    if (pengujiRule.hasPenguji2 && !kaprodi.penguji2_nidn) {
+      missingDisposisi.push("penguji2Nidn");
+    }
     if (missingDisposisi.length > 0) {
-      await conn.rollback();
-      txStarted = false;
       return res.status(400).json({
         ok: false,
         message: `Field disposisi berikut belum diisi: ${missingDisposisi.join(", ")}`,
       });
     }
+    if (!pengujiRule.hasPenguji2 && kaprodi.penguji2_nidn) {
+      return res.status(400).json({ ok: false, message: SINGLE_PENGUJI_MESSAGE });
+    }
+    // A date saved on an earlier day may have passed since.
+    if (isPastTanggal(kaprodi.tanggal_sidang)) {
+      return res
+        .status(400)
+        .json({ ok: false, message: "Tanggal sidang tidak boleh sebelum hari ini" });
+    }
 
-    const sidang = await getActiveSidang(conn, skripsiId);
-    if (
-      !sidang ||
-      !["VERIFIED", "WAITING_FOR_DISPOSISI"].includes(sidang.status)
-    ) {
-      await conn.rollback();
-      txStarted = false;
-      return res.status(409).json({
-        ok: false,
-        message:
-          "Pengajuan Sidang harus berstatus WAITING_FOR_DISPOSISI sebelum mengirim disposisi",
-      });
+    // Kaprodi is the only one who sets penguji for Bisnis Digital, so the pembimbing/duplicate
+    // check the student's form runs must also run here.
+    const [[pembimbingRow]] = await db.query(
+      `SELECT pembimbing1_nidn, pembimbing2_nidn FROM skripsi WHERE id = ? LIMIT 1`,
+      [skripsiId],
+    );
+    const disposisiPengujiError = validatePengujiAssignment({
+      penguji1Nidn: kaprodi.penguji1_nidn,
+      penguji2Nidn: kaprodi.penguji2_nidn,
+      pembimbing1Nidn: pembimbingRow?.pembimbing1_nidn ?? null,
+      pembimbing2Nidn: pembimbingRow?.pembimbing2_nidn ?? null,
+    });
+    if (disposisiPengujiError) {
+      return res.status(400).json({ ok: false, message: disposisiPengujiError });
     }
 
     const submitDisposisiEligibilityError = await getIneligiblePengujiMessage(
-      conn,
+      db,
       kaprodi.program_studi_id,
+      pengajuan.jenis,
       {
         penguji1Nidn: kaprodi.penguji1_nidn,
         penguji2Nidn: kaprodi.penguji2_nidn,
       },
     );
     if (submitDisposisiEligibilityError) {
-      await conn.rollback();
-      txStarted = false;
       return res
         .status(400)
         .json({ ok: false, message: submitDisposisiEligibilityError });
     }
 
-    const [[docData]] = await conn.query(
+    const tanggalDisposisi = toIsoDate();
+    const kaprodiForDocs = { ...kaprodi, tanggal_disposisi: tanggalDisposisi };
+
+    const [[docData]] = await db.query(
       `SELECT
          s.npm, m.nama AS nama_mahasiswa,
          ps.nama AS prodi_nama,
-         f.nama AS fakultas_nama,
          s.judul AS judul_skripsi,
          d1.nama AS dospem1_nama,
          d2.nama AS dospem2_nama,
-         md_kaprodi.dsnTtd AS kaprodi_sig,
+         ps.kaprodi_staff_usr_id,
          COALESCE(staf_kaprodi.nama, d_kaprodi.nama) AS nama_kaprodi,
          u_mhs.signature_image AS mahasiswa_sig
        FROM skripsi s
@@ -2908,142 +3342,144 @@ exports.submitDisposisi = async (req, res, next) => {
        JOIN program_studi ps ON ps.id = s.program_studi_id
        LEFT JOIN dosen d1 ON d1.nidn = s.pembimbing1_nidn
        LEFT JOIN dosen d2 ON d2.nidn = s.pembimbing2_nidn
-       LEFT JOIN fakultas f ON f.id = ps.fakultas_id
        LEFT JOIN staf staf_kaprodi ON staf_kaprodi.usr_id = ps.kaprodi_staff_usr_id
        LEFT JOIN dosen d_kaprodi ON d_kaprodi.nidn = ps.kaprodi_nidn
-       LEFT JOIN widya_miko.c_useradm cua_kaprodi ON cua_kaprodi.usrId = ps.kaprodi_staff_usr_id
-       LEFT JOIN widya_miko.m_dosen md_kaprodi ON md_kaprodi.dsnNama = cua_kaprodi.usrNama
        LEFT JOIN users u_mhs ON u_mhs.npm = s.npm AND u_mhs.is_active = 1
        WHERE s.id = ? LIMIT 1`,
       [skripsiId],
     );
-
     const npm = docData?.npm ?? "";
-    const sidangDateFormatted = kaprodi.tanggal_sidang
-      ? formatTanggal(new Date(kaprodi.tanggal_sidang))
-      : "";
-    const disposisiDateFormatted = kaprodi.tanggal_disposisi
-      ? formatTanggal(new Date(kaprodi.tanggal_disposisi))
-      : "";
-    const waktuSidangFormatted = kaprodi.waktu_sidang
-      ? String(kaprodi.waktu_sidang).substring(0, 5)
-      : "";
 
-    const [[pg1RowDisposisi]] = await conn.query(
-      `SELECT nama FROM dosen WHERE nidn = ? LIMIT 1`,
-      [kaprodi.penguji1_nidn],
-    );
-    const [[pg2RowDisposisi]] = await conn.query(
-      `SELECT nama FROM dosen WHERE nidn = ? LIMIT 1`,
-      [kaprodi.penguji2_nidn],
-    );
+    const documents = [];
+    // Bisnis Digital has no Lembar Usulan Penguji, so nothing is regenerated or signed for it here.
+    if (pengujiRule.studentPicks) {
+      const kaprodiSig = await getStaffSignature(db, docData?.kaprodi_staff_usr_id);
+      assertSignatures([
+        { role: "Kaprodi", nama: docData?.nama_kaprodi, signatureImage: kaprodiSig },
+        {
+          role: "Mahasiswa",
+          nama: docData?.nama_mahasiswa,
+          signatureImage: docData?.mahasiswa_sig,
+        },
+      ]);
+      const [[pg1Row]] = await db.query(`SELECT nama FROM dosen WHERE nidn = ? LIMIT 1`, [
+        kaprodi.penguji1_nidn,
+      ]);
+      const [[pg2Row]] = await db.query(`SELECT nama FROM dosen WHERE nidn = ? LIMIT 1`, [
+        kaprodi.penguji2_nidn,
+      ]);
+      const usulanBuffer = await generateUsulanPengujiFTI({
+        tanggal: formatTanggal(new Date()),
+        programStudi: docData?.prodi_nama ?? "",
+        ketuaProgramStudi: {
+          nama: docData?.nama_kaprodi ?? "",
+          signatureBase64: kaprodiSig ?? null,
+        },
+        mahasiswa: {
+          nama: docData?.nama_mahasiswa ?? npm,
+          npm,
+          pembimbingUtama: docData?.dospem1_nama ?? "",
+          pembimbingKedua: docData?.dospem2_nama ?? "",
+          judulSkripsi: docData?.judul_skripsi ?? "",
+          signatureBase64: docData?.mahasiswa_sig ?? null,
+        },
+        pilihanPenguji: await buildPilihanPenguji(db, kaprodi.program_studi_id, pengajuan.jenis, {
+          penguji1Nidn: kaprodi.usulan_penguji1_nidn ?? kaprodi.penguji1_nidn,
+          penguji2Nidn: kaprodi.usulan_penguji2_nidn ?? kaprodi.penguji2_nidn,
+        }),
+        disposisi: {
+          pengujiUtama: pg1Row?.nama ?? "",
+          pengujiKedua: pg2Row?.nama ?? "",
+          tanggalUjian: formatTanggal(new Date(kaprodi.tanggal_sidang)),
+          waktuUjian: String(kaprodi.waktu_sidang).substring(0, 5),
+          tanggalDisposisi: formatTanggal(new Date(`${tanggalDisposisi}T00:00:00`)),
+          signatureBase64: kaprodiSig ?? null,
+        },
+      });
+      documents.push({
+        fileType: "LEMBAR_USULAN_PENGUJI",
+        fileName: `Lembar_Usulan_Penguji_${npm}.pdf`,
+        base64: Buffer.from(usulanBuffer).toString("base64"),
+      });
+    }
+    if (pengajuan.jenis === JENIS.SEMINAR_BISNIS_DIGITAL) {
+      documents.push(
+        await buildPermohonanSeminar(db, skripsiId, kaprodiForDocs, { disposisi: true }),
+      );
+    }
 
-    assertSignatures([
-      {
-        role: "Kaprodi",
-        nama: docData?.nama_kaprodi,
-        signatureImage: docData?.kaprodi_sig,
-      },
-      {
-        role: "Mahasiswa",
-        nama: docData?.nama_mahasiswa,
-        signatureImage: docData?.mahasiswa_sig,
-      },
-    ]);
+    conn = await db.getConnection();
+    await conn.beginTransaction();
+    txStarted = true;
 
-    const dataUsulanPengujiFTI = {
-      tanggal: formatTanggal(new Date()),
-      programStudi: docData?.prodi_nama ?? "",
-      ketuaProgramStudi: {
-        nama: docData?.nama_kaprodi ?? "",
-        signatureBase64: docData?.kaprodi_sig ?? null,
-      },
-      mahasiswa: {
-        nama: docData?.nama_mahasiswa ?? npm,
-        npm,
-        pembimbingUtama: docData?.dospem1_nama ?? "",
-        pembimbingKedua: docData?.dospem2_nama ?? "",
-        judulSkripsi: docData?.judul_skripsi ?? "",
-        signatureBase64: docData?.mahasiswa_sig ?? null,
-      },
-      pilihanPenguji: {
-        utamaNomor: resolvePengujiChoice(pg1RowDisposisi?.nama, "utama"),
-        keduaNomor: resolvePengujiChoice(pg2RowDisposisi?.nama, "kedua"),
-      },
-      disposisi: {
-        pengujiUtama: pg1RowDisposisi?.nama ?? "",
-        pengujiKedua: pg2RowDisposisi?.nama ?? "",
-        tanggalUjian: sidangDateFormatted,
-        waktuUjian: waktuSidangFormatted,
-        tanggalDisposisi: disposisiDateFormatted,
-        signatureBase64: docData?.kaprodi_sig ?? null,
-      },
-    };
-    const usulanBuffer = await generateUsulanPengujiFTI(dataUsulanPengujiFTI);
-    const usulanBase64 = Buffer.from(usulanBuffer).toString("base64");
-    const mimeUsulanPdf = "application/pdf";
+    // Both rows locked and re-checked: a double submit or an edit since the render gets a 409.
+    const [[lockedPengajuan]] = await conn.query(
+      `SELECT status FROM pengajuan_sidang WHERE id = ? FOR UPDATE`,
+      [pengajuan.id],
+    );
+    const [[lockedKaprodi]] = await conn.query(
+      `SELECT * FROM pengajuan_sidang_kaprodi WHERE id = ? FOR UPDATE`,
+      [kaprodi.id],
+    );
+    const lockedError = disposisiStateError(
+      { ...pengajuan, status: lockedPengajuan?.status },
+      lockedKaprodi,
+    );
+    if (lockedError) {
+      await conn.rollback();
+      txStarted = false;
+      return res
+        .status(lockedError.status)
+        .json({ ok: false, message: lockedError.message });
+    }
+    if (
+      rowFingerprint(lockedKaprodi, DISPOSISI_FIELDS) !==
+      rowFingerprint(kaprodi, DISPOSISI_FIELDS)
+    ) {
+      await conn.rollback();
+      txStarted = false;
+      return res.status(409).json({ ok: false, message: CHANGED_WHILE_PROCESSING_MESSAGE });
+    }
 
-    await conn.query(
-      `DELETE FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ? AND file_type = 'LEMBAR_USULAN_PENGUJI'`,
-      [sidang.id],
-    );
-    await conn.query(
-      `INSERT INTO pengajuan_sidang_files
-         (pengajuan_sidang_id, file_type, file_name, mime_type, file_content, source, status)
-       VALUES (?, 'LEMBAR_USULAN_PENGUJI', ?, ?, ?, 'SYSTEM', 'VERIFIED')`,
-      [
-        sidang.id,
-        `Lembar_Usulan_Penguji_${npm}.pdf`,
-        mimeUsulanPdf,
-        usulanBase64,
-      ],
-    );
+    for (const doc of documents) {
+      await upsertGeneratedFile(conn, pengajuan.id, doc);
+    }
 
     await conn.query(
       `UPDATE pengajuan_sidang_kaprodi
-       SET status = 'DISPOSISI_SENT', disposisi_submitted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+       SET status = 'DISPOSISI_SENT', tanggal_disposisi = ?, disposisi_submitted_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
        WHERE id = ?`,
-      [kaprodi.id],
+      [tanggalDisposisi, kaprodi.id],
     );
 
     await conn.query(
       `UPDATE pengajuan_sidang
        SET status = 'WAITING_FOR_SURAT', updated_at = CURRENT_TIMESTAMP
        WHERE id = ?`,
-      [sidang.id],
+      [pengajuan.id],
     );
 
     const namaMahasiswa = docData?.nama_mahasiswa ?? npm;
+    const kegiatan = kegiatanLabel(pengajuan.jenis);
 
-    // Notify mahasiswa that schedule has been set and surat is pending
-    const [[studentRow]] = await conn.query(
-      `SELECT u.id FROM users u
-       JOIN skripsi s ON s.npm = u.npm
-       WHERE s.id = ? AND u.is_active = 1 LIMIT 1`,
-      [skripsiId],
-    );
-    if (studentRow) {
+    const studentUserId = await getStudentUserId(conn, skripsiId);
+    if (studentUserId) {
       await insertNotification(
         conn,
-        studentRow.id,
+        studentUserId,
         "SIDANG_DISPOSISI_SUBMITTED",
-        "Kaprodi telah mengisi jadwal sidang. Menunggu surat undangan dari Sekretariat.",
+        `Kaprodi telah mengisi jadwal ${kegiatan}. Menunggu surat undangan dari Sekretariat.`,
         "/student/pengajuan-sidang",
       );
     }
 
-    const [sekRows] = await conn.query(
-      `SELECT u.id FROM users u
-       JOIN user_roles ur ON ur.user_id = u.id
-       JOIN roles r ON r.id = ur.role_id
-       WHERE r.code = 'SEKRETARIAT'`,
-    );
-    for (const sek of sekRows) {
+    for (const sekId of await getSekretariatUserIds(conn)) {
       await insertNotification(
         conn,
-        sek.id,
+        sekId,
         "DISPOSISI_SIDANG_SENT",
-        `Kaprodi telah mengirim disposisi penguji dan jadwal sidang untuk mahasiswa ${namaMahasiswa}`,
+        `Kaprodi telah mengirim disposisi penguji dan jadwal ${kegiatan} untuk mahasiswa ${namaMahasiswa}`,
         "/sekretariat/disposisi-sidang",
       );
     }
@@ -3057,6 +3493,7 @@ exports.submitDisposisi = async (req, res, next) => {
       data: {
         id: kaprodi.id,
         status: "DISPOSISI_SENT",
+        tanggalDisposisi,
         disposisiSubmittedAt: new Date(),
       },
     });
@@ -3066,7 +3503,7 @@ exports.submitDisposisi = async (req, res, next) => {
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    conn?.release();
   }
 };
 
@@ -3099,15 +3536,21 @@ exports.listDisposisiForSekretariat = async (req, res, next) => {
       conditions.push("s.program_studi_id = ?");
       params.push(programStudiIdParam);
     }
+    // Optional ?jenis=SKRIPSI|SEMINAR_BISNIS_DIGITAL; omitted lists both.
+    if (["SKRIPSI", "SEMINAR_BISNIS_DIGITAL"].includes(req.query?.jenis)) {
+      conditions.push("ps2.jenis = ?");
+      params.push(req.query.jenis);
+    }
 
     const [rows] = await db.query(
       `SELECT
          ps2.id AS pengajuan_sidang_id,
          ps2.skripsi_id,
+         ps2.jenis,
          m.nama AS nama_mahasiswa,
          s.npm,
          prog.nama AS program_studi_nama,
-         s.judul AS judul_skripsi,
+         COALESCE(lanjutan.judul_seminar, s.judul) AS judul_skripsi,
          psk.status AS kaprodi_status,
          psk.tanggal_sidang,
          psk.waktu_sidang,
@@ -3125,8 +3568,10 @@ exports.listDisposisiForSekretariat = async (req, res, next) => {
        JOIN program_studi prog ON prog.id = s.program_studi_id
        LEFT JOIN dosen d_pg1 ON d_pg1.nidn = psk.penguji1_nidn
        LEFT JOIN dosen d_pg2 ON d_pg2.nidn = psk.penguji2_nidn
+       LEFT JOIN sidang sd ON sd.pengajuan_sidang_id = ps2.id
+       LEFT JOIN pengajuan_sk_skripsi_lanjutan lanjutan ON lanjutan.seminar_sidang_id = sd.id
        WHERE ${conditions.join(" AND ")}
-         AND ps2.status IN ('VERIFIED','WAITING_FOR_DISPOSISI','WAITING_FOR_SURAT','COMPLETED','REJECTED')
+         AND ps2.status IN ('VERIFIED','WAITING_FOR_DISPOSISI','WAITING_FOR_SURAT','COMPLETED')
        ORDER BY psk.disposisi_submitted_at DESC, psk.reviewed_at DESC`,
       params,
     );
@@ -3152,18 +3597,19 @@ exports.generateSuratUndangan = async (req, res, next) => {
     if (!Number.isFinite(skripsiId) || skripsiId <= 0) {
       return res.status(400).json({ ok: false, message: "Invalid skripsiId" });
     }
+    const jenis = await resolveJenis(conn, skripsiId);
 
     await conn.beginTransaction();
     txStarted = true;
 
     const [[sidang]] = await conn.query(
       `SELECT * FROM pengajuan_sidang
-       WHERE skripsi_id = ?
+       WHERE skripsi_id = ? AND jenis = ?
        ORDER BY
          CASE WHEN status = 'WAITING_FOR_SURAT' THEN 0 ELSE 1 END ASC,
          created_at DESC
        LIMIT 1 FOR UPDATE`,
-      [skripsiId],
+      [skripsiId, jenis],
     );
     if (!sidang) {
       await conn.rollback();
@@ -3188,7 +3634,7 @@ exports.generateSuratUndangan = async (req, res, next) => {
       `SELECT
          s.npm,
          m.nama AS nama_mahasiswa,
-         m.email AS mahasiswa_email,
+         NULLIF(TRIM(sim_usr.mhsEmail), '') AS mahasiswa_email,
          ps.id AS program_studi_id,
          ps.nama AS prodi_nama,
          ps.kode AS ps_kode,
@@ -3198,24 +3644,30 @@ exports.generateSuratUndangan = async (req, res, next) => {
          s.judul AS judul_skripsi,
          d1.nama AS pembimbing1_nama, s.pembimbing1_nidn,
          d2.nama AS pembimbing2_nama, s.pembimbing2_nidn,
-         psk.nomor_surat, psk.verified_at AS sk_verified_at,
+         COALESCE(skl.nomor_surat, psk.nomor_surat) AS nomor_surat,
+         COALESCE(skl.completed_at, psk.verified_at) AS sk_verified_at,
          psk_k.penguji1_nidn, d_pg1.nama AS penguji1_nama,
          psk_k.penguji2_nidn, d_pg2.nama AS penguji2_nama,
          psk_k.tanggal_sidang, psk_k.waktu_sidang, psk_k.tempat_sidang,
          psk_k.tanggal_disposisi
        FROM skripsi s
        JOIN mahasiswa m ON m.npm = s.npm
+       LEFT JOIN widya_miko.m_mahasiswa sim_mhs ON sim_mhs.mhsNpm = s.npm
+       LEFT JOIN widya_miko.m_usermhs sim_usr ON sim_usr.mhsId = sim_mhs.mhsId AND sim_usr.del = 0
        JOIN program_studi ps ON ps.id = s.program_studi_id
        JOIN fakultas f ON f.id = ps.fakultas_id
        LEFT JOIN dosen d1 ON d1.nidn = s.pembimbing1_nidn
        LEFT JOIN dosen d2 ON d2.nidn = s.pembimbing2_nidn
        LEFT JOIN pengajuan_sk_penelitian psk ON psk.outline_id = s.outline_id
+       -- A Sidang Skripsi after the Seminar cites the SK Skripsi issued through the bridge.
+       LEFT JOIN pengajuan_sk_skripsi_lanjutan skl
+              ON skl.skripsi_id = s.id AND skl.status = 'COMPLETED' AND ? = 'SKRIPSI'
        LEFT JOIN pengajuan_sidang_kaprodi psk_k ON psk_k.pengajuan_sidang_id = ?
        LEFT JOIN dosen d_pg1 ON d_pg1.nidn = psk_k.penguji1_nidn
        LEFT JOIN dosen d_pg2 ON d_pg2.nidn = psk_k.penguji2_nidn
        WHERE s.id = ?
        LIMIT 1`,
-      [sidang.id, skripsiId],
+      [jenis, sidang.id, skripsiId],
     );
     // ujian_ke lives on pengajuan_sidang (already fetched as `sidang`)
     if (dataRow) dataRow.ujian_ke = sidang.ujian_ke ?? 1;
@@ -3224,16 +3676,7 @@ exports.generateSuratUndangan = async (req, res, next) => {
 
     // Kaprodi signature + name
     const kaprodiStaffUserId = dataRow?.kaprodi_staff_usr_id ?? null;
-    const [[kaprodiUserRow]] = kaprodiStaffUserId
-      ? await conn.query(
-          `SELECT d.dsnTtd AS signature_image
-           FROM widya_miko.c_useradm u
-           JOIN widya_miko.m_dosen d ON d.dsnNama = u.usrNama
-           WHERE u.usrId = ?
-           LIMIT 1`,
-          [kaprodiStaffUserId],
-        )
-      : [[null]];
+    const kaprodiSignature = await getStaffSignature(conn, kaprodiStaffUserId);
     const [[kaprodiStaffRow]] = kaprodiStaffUserId
       ? await conn.query(`SELECT nama FROM staf WHERE usr_id = ? LIMIT 1`, [
           kaprodiStaffUserId,
@@ -3244,7 +3687,7 @@ exports.generateSuratUndangan = async (req, res, next) => {
       {
         role: "Kaprodi",
         nama: kaprodiStaffRow?.nama,
-        signatureImage: kaprodiUserRow?.signature_image,
+        signatureImage: kaprodiSignature,
       },
     ]);
 
@@ -3266,21 +3709,34 @@ exports.generateSuratUndangan = async (req, res, next) => {
         getDosenEmail(dataRow?.penguji2_nidn),
       ]);
 
-    // Generate nomor_surat for surat undangan (monthly sequence per prodi, resets each month)
+    // Generate nomor_surat for surat undangan (monthly sequence per prodi, resets each month).
+    // Locking the prodi row serializes concurrent generations for the same prodi, and the count
+    // is a locking read (FOR SHARE) so it sees letters committed while we waited for that lock —
+    // a plain read would use this transaction's older snapshot and hand out a duplicate number.
+    // The month comes from the Node clock, so the new sidang row stores this same `now` as its
+    // created_at (not MySQL's CURRENT_TIMESTAMP): with the DB in UTC and the app in WIB, the two
+    // disagree on the month for the first hours of each month, which would repeat a number.
     const now = new Date();
     const year = now.getFullYear();
     const month = now.getMonth() + 1;
+    await conn.query(`SELECT id FROM program_studi WHERE id = ? FOR UPDATE`, [
+      dataRow?.program_studi_id,
+    ]);
     const [[{ seq }]] = await conn.query(
       `SELECT COUNT(*) AS seq
        FROM sidang sd
        JOIN skripsi sk ON sk.id = sd.skripsi_id
        WHERE sk.program_studi_id = ?
+         AND sd.jenis = ?
          AND sd.nomor_surat IS NOT NULL
          AND YEAR(sd.created_at) = ?
-         AND MONTH(sd.created_at) = ?`,
-      [dataRow?.program_studi_id, year, month],
+         AND MONTH(sd.created_at) = ?
+       FOR SHARE`,
+      [dataRow?.program_studi_id, jenis, year, month],
     );
-    const nomorSuratSidang = `${String(Number(seq) + 1).padStart(3, "0")}/${dataRow?.f_kode ?? ""}/${dataRow?.ps_kode ?? ""}/Sidang-Skripsi/${BULAN_ROMAWI[month - 1]}/${year}`;
+    const isSeminar = jenis === JENIS.SEMINAR_BISNIS_DIGITAL;
+    const kodeSuratSidang = isSeminar ? "Seminar" : "Sidang-Skripsi";
+    const nomorSuratSidang = `${String(Number(seq) + 1).padStart(3, "0")}/${dataRow?.f_kode ?? ""}/${dataRow?.ps_kode ?? ""}/${kodeSuratSidang}/${BULAN_ROMAWI[month - 1]}/${year}`;
 
     // Format dates
     const today = formatTanggal(new Date());
@@ -3317,12 +3773,19 @@ exports.generateSuratUndangan = async (req, res, next) => {
       tempatSidang: dataRow?.tempat_sidang ?? "",
       ketuaProgramStudi: {
         nama: kaprodiStaffRow?.nama ?? "",
-        signatureBase64: kaprodiUserRow?.signature_image ?? null,
+        signatureBase64: kaprodiSignature ?? null,
       },
     };
-    const suratBuffer = await generateSuratUndanganSidangFTI(
-      dataSuratUndanganSidangFTI,
-    );
+    const suratBuffer = isSeminar
+      ? await generateSuratUndanganSeminarProposalFTI({
+          ...dataSuratUndanganSidangFTI,
+          pengajar: {
+            pembimbingPertama: dataRow?.pembimbing1_nama ?? "",
+            pembimbingKedua: dataRow?.pembimbing2_nama ?? "",
+            penguji: dataRow?.penguji1_nama ?? "",
+          },
+        })
+      : await generateSuratUndanganSidangFTI(dataSuratUndanganSidangFTI);
     const fileBase64 = Buffer.from(suratBuffer).toString("base64");
     const mimeSuratUndanganPdf = "application/pdf";
 
@@ -3364,9 +3827,9 @@ exports.generateSuratUndangan = async (req, res, next) => {
     if (!existingSidang) {
       const [sidangIns] = await conn.query(
         `INSERT INTO sidang
-           (skripsi_id, nomor_surat, pengajuan_sidang_id)
-         VALUES (?, ?, ?)`,
-        [skripsiId, nomorSuratSidang, sidang.id],
+           (skripsi_id, jenis, nomor_surat, pengajuan_sidang_id, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+        [skripsiId, sidang.jenis, nomorSuratSidang, sidang.id, now],
       );
       const newSidangId = sidangIns.insertId;
 
@@ -3386,29 +3849,26 @@ exports.generateSuratUndangan = async (req, res, next) => {
         resolveUserId(dataRow?.penguji2_nidn),
       ]);
 
+      // A Seminar Bisnis Digital sidang has one penguji: 3 penilaian and 1 notulen instead of 4 and 2.
+      const hasPenguji2 = sidang.jenis !== JENIS.SEMINAR_BISNIS_DIGITAL;
+      const pengujiRows = [
+        ["PENGUJI_1", pg1UserId],
+        ...(hasPenguji2 ? [["PENGUJI_2", pg2UserId]] : []),
+      ];
+      const penilaianRows = [
+        ["PEMBIMBING_1", p1UserId],
+        ["PEMBIMBING_2", p2UserId],
+        ...pengujiRows,
+      ];
+
       await conn.query(
-        `INSERT INTO sidang_penilaian (sidang_id, role, user_id) VALUES
-           (?, 'PEMBIMBING_1', ?),
-           (?, 'PEMBIMBING_2', ?),
-           (?, 'PENGUJI_1', ?),
-           (?, 'PENGUJI_2', ?)`,
-        [
-          newSidangId,
-          p1UserId,
-          newSidangId,
-          p2UserId,
-          newSidangId,
-          pg1UserId,
-          newSidangId,
-          pg2UserId,
-        ],
+        `INSERT INTO sidang_penilaian (sidang_id, role, user_id) VALUES ?`,
+        [penilaianRows.map(([role, userId]) => [newSidangId, role, userId])],
       );
 
       await conn.query(
-        `INSERT INTO sidang_notulen (sidang_id, role, user_id) VALUES
-           (?, 'PENGUJI_1', ?),
-           (?, 'PENGUJI_2', ?)`,
-        [newSidangId, pg1UserId, newSidangId, pg2UserId],
+        `INSERT INTO sidang_notulen (sidang_id, role, user_id) VALUES ?`,
+        [pengujiRows.map(([role, userId]) => [newSidangId, role, userId])],
       );
 
       await conn.query(
@@ -3417,18 +3877,13 @@ exports.generateSuratUndangan = async (req, res, next) => {
       );
     }
 
-    const [[studentRow]] = await conn.query(
-      `SELECT u.id FROM users u
-       JOIN skripsi s ON s.npm = u.npm
-       WHERE s.id = ? AND u.is_active = 1 LIMIT 1`,
-      [skripsiId],
-    );
-    if (studentRow) {
+    const studentUserId = await getStudentUserId(conn, skripsiId);
+    if (studentUserId) {
       await insertNotification(
         conn,
-        studentRow.id,
+        studentUserId,
         "SIDANG_COMPLETED",
-        "Surat undangan sidang telah dikirim. Pengajuan sidang selesai.",
+        `Surat undangan ${kegiatanLabel(sidang.jenis)} telah dikirim. Pengajuan ${kegiatanLabel(sidang.jenis)} selesai.`,
         "/student/pengajuan-sidang",
       );
     }
@@ -3436,7 +3891,10 @@ exports.generateSuratUndangan = async (req, res, next) => {
     await conn.commit();
     txStarted = false;
 
-    // Best-effort email dispatch after commit — errors are logged but do not fail the response
+    // Best-effort email after commit — failures are logged but never fail the response, since the
+    // surat is already stored. It is awaited because on Vercel a send left running after the
+    // response can be frozen mid-way and silently dropped; the timeout caps how long a slow SMTP
+    // server can hold the request.
     const recipients = [
       pembimbing1Email,
       pembimbing2Email,
@@ -3446,21 +3904,35 @@ exports.generateSuratUndangan = async (req, res, next) => {
     ].filter(Boolean);
 
     if (recipients.length > 0) {
-      sendSuratUndangan({
-        recipients,
-        suratBuffer,
-        npm,
-        namaMahasiswa: dataRow?.nama_mahasiswa ?? "",
-        sidangDate,
-        sidangTime,
-        tempat: dataRow?.tempat_sidang ?? "",
-        judulSkripsi: dataRow?.judul_skripsi ?? "",
-      }).catch((err) => {
+      let emailTimer;
+      try {
+        await Promise.race([
+          sendSuratUndangan({
+            recipients,
+            suratBuffer,
+            npm,
+            namaMahasiswa: dataRow?.nama_mahasiswa ?? "",
+            sidangDate,
+            sidangTime,
+            tempat: dataRow?.tempat_sidang ?? "",
+            judulSkripsi: dataRow?.judul_skripsi ?? "",
+            namaKegiatan: isSeminar ? "Seminar Proposal" : "Sidang Skripsi",
+          }),
+          new Promise((_, reject) => {
+            emailTimer = setTimeout(
+              () => reject(new Error("timeout after 10s")),
+              10000,
+            );
+          }),
+        ]);
+      } catch (err) {
         console.error(
           "[generateSuratUndangan] email dispatch failed:",
           err?.message ?? err,
         );
-      });
+      } finally {
+        clearTimeout(emailTimer);
+      }
     }
 
     return res.json({ ok: true, data: { status: "COMPLETED" } });
