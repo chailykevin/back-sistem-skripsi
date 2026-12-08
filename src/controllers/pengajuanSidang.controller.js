@@ -3560,6 +3560,8 @@ exports.listDisposisiForSekretariat = async (req, res, next) => {
          d_pg1.nama AS penguji1_nama,
          psk.penguji2_nidn,
          d_pg2.nama AS penguji2_nama,
+         d_pb1.nama AS pembimbing1_nama,
+         d_pb2.nama AS pembimbing2_nama,
          psk.disposisi_submitted_at
        FROM pengajuan_sidang_kaprodi psk
        JOIN pengajuan_sidang ps2 ON ps2.id = psk.pengajuan_sidang_id
@@ -3568,6 +3570,8 @@ exports.listDisposisiForSekretariat = async (req, res, next) => {
        JOIN program_studi prog ON prog.id = s.program_studi_id
        LEFT JOIN dosen d_pg1 ON d_pg1.nidn = psk.penguji1_nidn
        LEFT JOIN dosen d_pg2 ON d_pg2.nidn = psk.penguji2_nidn
+       LEFT JOIN dosen d_pb1 ON d_pb1.nidn = s.pembimbing1_nidn
+       LEFT JOIN dosen d_pb2 ON d_pb2.nidn = s.pembimbing2_nidn
        LEFT JOIN sidang sd ON sd.pengajuan_sidang_id = ps2.id
        LEFT JOIN pengajuan_sk_skripsi_lanjutan lanjutan ON lanjutan.seminar_sidang_id = sd.id
        WHERE ${conditions.join(" AND ")}
@@ -3671,6 +3675,15 @@ exports.generateSuratUndangan = async (req, res, next) => {
     );
     // ujian_ke lives on pengajuan_sidang (already fetched as `sidang`)
     if (dataRow) dataRow.ujian_ke = sidang.ujian_ke ?? 1;
+
+    if (dataRow?.tanggal_sidang && isPastTanggal(dataRow.tanggal_sidang) && req.body?.confirmPastDate !== true) {
+      await conn.rollback();
+      txStarted = false;
+      return res.status(409).json({
+        ok: false,
+        message: "Tanggal sidang sudah lewat. Centang konfirmasi untuk tetap mengirim surat dengan tanggal ini.",
+      });
+    }
 
     const npm = dataRow?.npm ?? "";
 

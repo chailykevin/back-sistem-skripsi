@@ -1641,4 +1641,4 @@ async function getStudentDashboard(userId) {
   };
 }
 
-module.exports = { getStudentDashboard };
+module.exports = { getStudentDashboard, findWindow };
