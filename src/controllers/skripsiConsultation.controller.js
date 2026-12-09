@@ -17,6 +17,7 @@ const {
 const {
   generateKartuPenulisanSkripsiFTI,
 } = require("../services/generateKartuPenulisanSkripsiFTI.js");
+const { assertAttemptActive, assertNotEnded, notEndedSkripsi } = require("../services/akhiriSkripsi.service");
 const { getStudentNpm, getLecturerNidn, getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity");
 const {
   assertSignatures,
@@ -506,6 +507,8 @@ exports.initKartu = async (req, res, next) => {
     await conn.beginTransaction();
     txStarted = true;
 
+    await assertAttemptActive(conn, { skripsiId });
+
     const [skRows] = await conn.query(
       `SELECT psk.id FROM pengajuan_sk_penelitian psk
        JOIN skripsi s ON s.outline_id = psk.outline_id
@@ -747,8 +750,12 @@ exports.submitMyChapter = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
+    await assertNotEnded(db, { skripsiId });
+
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { skripsiId });
 
     const [kartuRows] = await conn.query(
       `SELECT k.* FROM kartu_konsultasi_skripsi k
@@ -1032,6 +1039,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     if (!preStage) {
       return res.status(404).json({ ok: false, message: "Stage not found" });
     }
+    await assertNotEnded(db, { skripsiId: preStage.skripsi_id });
 
     const shouldRequireSignature =
       (preStage.stage === "PEMBIMBING_2" && decisionStatus === "CONTINUE") ||
@@ -1068,6 +1076,8 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { skripsiId: preStage.skripsi_id });
 
     await conn.query(
       `SELECT id FROM kartu_konsultasi_skripsi WHERE id = ? FOR UPDATE`,
@@ -1665,6 +1675,13 @@ exports.listForKaprodi = async (req, res, next) => {
       params.push(String(periodeAkademik));
     }
 
+    if (
+      ["PEMBIMBING_2", "PEMBIMBING_1"].includes(stage) ||
+      ["WAITING_SUBMISSION", "SUBMITTED", "NEED_REVISION"].includes(status)
+    ) {
+      where.push(notEndedSkripsi("sk"));
+    }
+
     const [kartuRows] = await db.query(
       `SELECT
          k.id AS kartu_id, k.skripsi_id, sk.npm,
@@ -1677,7 +1694,9 @@ exports.listForKaprodi = async (req, res, next) => {
          osp.tahun_akademik AS period_tahun_akademik,
          osp.periode_akademik AS period_periode_akademik,
          o.cohort_tahun_akademik,
-         o.cohort_periode_akademik
+         o.cohort_periode_akademik,
+         pk.created_at AS diakhiri_at,
+         pk.alasan AS diakhiri_alasan
        FROM kartu_konsultasi_skripsi k
        JOIN skripsi sk ON sk.id = k.skripsi_id
        LEFT JOIN outline o ON o.id = sk.outline_id
@@ -1687,6 +1706,7 @@ exports.listForKaprodi = async (req, res, next) => {
        LEFT JOIN dosen d2 ON d2.nidn = sk.pembimbing2_nidn
        LEFT JOIN pengajuan_sk_penelitian psk ON psk.outline_id = sk.outline_id
        LEFT JOIN outline_submission_period osp ON osp.id = psk.submission_period_id
+       LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = sk.outline_id
        WHERE ${where.join(" AND ")}
        ORDER BY k.updated_at DESC`,
       params,

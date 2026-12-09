@@ -6,6 +6,7 @@ const {
 } = require("../utils/workflowStage");
 const { dosenSignatureExists } = require("../utils/signature");
 const { getOpenPeriod } = require("./outlineSubmissionPeriod.service");
+const { notEnded, notEndedSkripsi } = require("./akhiriSkripsi.service");
 const {
   loadPipelineData,
   resolveOutlinePosition,
@@ -195,7 +196,7 @@ async function getLecturerWork(nidn) {
        JOIN kartu_konsultasi_outline k ON k.id = s.kartu_konsultasi_outline_id
        JOIN outline o ON o.id = k.outline_id
        LEFT JOIN mahasiswa m ON m.npm = o.npm
-       WHERE s.pembimbing_nidn = ? AND s.current_status = 'SUBMITTED'`,
+       WHERE s.pembimbing_nidn = ? AND s.current_status = 'SUBMITTED' AND ${notEnded("o")}`,
       [nidn],
     ),
     db.query(
@@ -208,7 +209,7 @@ async function getLecturerWork(nidn) {
        JOIN kartu_konsultasi_skripsi k ON k.id = s.kartu_konsultasi_skripsi_id
        JOIN skripsi sk ON sk.id = k.skripsi_id
        LEFT JOIN mahasiswa m ON m.npm = sk.npm
-       WHERE s.pembimbing_nidn = ? AND s.current_status = 'SUBMITTED'`,
+       WHERE s.pembimbing_nidn = ? AND s.current_status = 'SUBMITTED' AND ${notEndedSkripsi("sk")}`,
       [nidn],
     ),
     db.query(
@@ -225,6 +226,7 @@ async function getLecturerWork(nidn) {
        LEFT JOIN mahasiswa m ON m.npm = sk.npm
        LEFT JOIN pengajuan_sidang_kaprodi psk ON psk.pengajuan_sidang_id = si.pengajuan_sidang_id
        WHERE st.current_status = 'SUBMITTED'
+         AND ${notEndedSkripsi("sk")}
          AND CASE st.signer_role
                WHEN 'PENGUJI_2' THEN psk.penguji2_nidn
                WHEN 'PENGUJI_1' THEN psk.penguji1_nidn

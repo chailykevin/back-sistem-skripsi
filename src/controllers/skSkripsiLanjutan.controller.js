@@ -12,6 +12,7 @@ const { assertSignatures, getStaffSignature } = require("../utils/signature");
 const { formatTanggal } = require("../utils/dates");
 const { JENIS } = require("../services/sidangScope.service");
 const { nextNomorSk } = require("../services/skNumber.service");
+const { assertAttemptActive } = require("../services/akhiriSkripsi.service");
 const {
   attachSidangSystemFiles,
 } = require("../services/pengajuanSidangSystemFiles.service");
@@ -34,7 +35,8 @@ const LIST_SELECT = `
     sk.npm, m.nama AS nama_mahasiswa, sk.program_studi_id, ps.nama AS program_studi_nama,
     psk.submission_period_id,
     d1.nama AS pembimbing1_nama, d2.nama AS pembimbing2_nama,
-    sd.hasil_sidang AS hasil_seminar, shp.rata AS rata_seminar, shp.grade AS grade_seminar
+    sd.hasil_sidang AS hasil_seminar, shp.rata AS rata_seminar, shp.grade AS grade_seminar,
+    pk.created_at AS diakhiri_at, pk.alasan AS diakhiri_alasan
   FROM pengajuan_sk_skripsi_lanjutan l
   JOIN skripsi sk ON sk.id = l.skripsi_id
   LEFT JOIN pengajuan_sk_penelitian psk ON psk.outline_id = sk.outline_id
@@ -43,7 +45,8 @@ const LIST_SELECT = `
   JOIN sidang sd ON sd.id = l.seminar_sidang_id
   LEFT JOIN sidang_hasil_penilaian shp ON shp.sidang_id = sd.id
   LEFT JOIN dosen d1 ON d1.nidn = sk.pembimbing1_nidn
-  LEFT JOIN dosen d2 ON d2.nidn = sk.pembimbing2_nidn`;
+  LEFT JOIN dosen d2 ON d2.nidn = sk.pembimbing2_nidn
+  LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = sk.outline_id`;
 
 function parseStatus(raw) {
   if (raw === undefined || raw === "") return null;
@@ -200,6 +203,8 @@ exports.forward = async (req, res, next) => {
 
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { skripsiId });
 
     const [[row]] = await conn.query(
       `SELECT l.id, l.status, sk.program_studi_id, sk.npm, m.nama AS nama_mahasiswa

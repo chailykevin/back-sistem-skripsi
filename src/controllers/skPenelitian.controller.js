@@ -36,6 +36,7 @@ const { formatTanggal } = require("../utils/dates");
 const { mimeFromFileName } = require("../utils/mime");
 const { UPLOAD_RULES, validateUpload } = require("../utils/upload");
 const { getSkSubmissionPeriod } = require("../services/outlineSubmissionPeriod.service");
+const { assertAttemptActive } = require("../services/akhiriSkripsi.service");
 
 const MIME_PDF = "application/pdf";
 
@@ -415,6 +416,8 @@ exports.initSkPenelitian = async (req, res, next) => {
     await conn.beginTransaction();
     txStarted = true;
 
+    await assertAttemptActive(conn, { outlineId });
+
     const [ins] = await conn.query(
       `INSERT INTO pengajuan_sk_penelitian (outline_id, status) VALUES (?, 'DRAFT')`,
       [outlineId],
@@ -531,6 +534,8 @@ exports.submitSkPenelitian = async (req, res, next) => {
 
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { outlineId });
 
     const [skRows] = await conn.query(
       `SELECT sk.*
@@ -851,6 +856,9 @@ exports.reviewSkPenelitian = async (req, res, next) => {
     await conn.beginTransaction();
     txStarted = true;
 
+    // Same lock order as the student's submit/resubmit (outline, then SK): VERIFY later inserts the
+    // skripsi, whose FK takes a lock on this outline.
+    await conn.query(`SELECT id FROM outline WHERE id = ? FOR UPDATE`, [outlineId]);
     const [skRows] = await conn.query(
       `SELECT * FROM pengajuan_sk_penelitian WHERE outline_id = ? LIMIT 1 FOR UPDATE`,
       [outlineId],
@@ -1107,6 +1115,8 @@ exports.resubmitSkPenelitian = async (req, res, next) => {
     await conn.beginTransaction();
     txStarted = true;
 
+    await assertAttemptActive(conn, { outlineId });
+
     const [skRows] = await conn.query(
       `SELECT sk.*
        FROM pengajuan_sk_penelitian sk
@@ -1263,6 +1273,8 @@ const LIST_SELECT = `
     sk.submission_period_id,
     o.program_studi_id,
     ps.nama AS program_studi_nama,
+    pk.created_at AS diakhiri_at,
+    pk.alasan AS diakhiri_alasan,
     EXISTS(
       SELECT 1 FROM pengajuan_sk_penelitian_files f
       WHERE f.pengajuan_sk_penelitian_id = sk.id AND f.file_type = 'SK_PENUNJUKAN_PEMBIMBING'
@@ -1282,7 +1294,8 @@ const LIST_SELECT = `
   FROM pengajuan_sk_penelitian sk
   JOIN outline o ON o.id = sk.outline_id
   LEFT JOIN mahasiswa m ON m.npm = o.npm
-  LEFT JOIN program_studi ps ON ps.id = o.program_studi_id`;
+  LEFT JOIN program_studi ps ON ps.id = o.program_studi_id
+  LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = o.id`;
 
 exports.listSkForSekretariat = async (req, res, next) => {
   try {

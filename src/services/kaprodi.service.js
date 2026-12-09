@@ -1,5 +1,6 @@
 const db = require("../db");
 const { getKaprodiProgramStudiIds } = require("../utils/identity");
+const { notEnded, notEndedSkripsi } = require("./akhiriSkripsi.service");
 
 async function getPendingActionsByRole(staffUsrId) {
   const programStudiIds = await getKaprodiProgramStudiIds(staffUsrId);
@@ -35,7 +36,7 @@ async function getPendingActionsByRole(staffUsrId) {
       `SELECT COUNT(*) AS c, TIMESTAMPDIFF(DAY, MIN(o.updated_at), NOW()) AS oldest
          FROM outline o
          JOIN mahasiswa m ON m.npm = o.npm
-         WHERE m.program_studi_id IN (${placeholders}) AND o.status = 'SUBMITTED'`,
+         WHERE m.program_studi_id IN (${placeholders}) AND o.status = 'SUBMITTED' AND ${notEnded("o")}`,
       programStudiIds,
     ),
     db.query(
@@ -43,7 +44,8 @@ async function getPendingActionsByRole(staffUsrId) {
          FROM pengajuan_disposisi_pembimbing pj
          JOIN mahasiswa m ON m.npm = pj.npm
          JOIN program_studi ps ON ps.id = m.program_studi_id
-         WHERE ps.id IN (${placeholders}) AND pj.status = 'SUBMITTED'`,
+         JOIN outline o ON o.id = pj.outline_id
+         WHERE ps.id IN (${placeholders}) AND pj.status = 'SUBMITTED' AND ${notEnded("o")}`,
       programStudiIds,
     ),
     db.query(
@@ -52,7 +54,7 @@ async function getPendingActionsByRole(staffUsrId) {
          JOIN pengajuan_sidang ON pengajuan_sidang.id = psk.pengajuan_sidang_id
          JOIN skripsi s ON s.id = pengajuan_sidang.skripsi_id
          JOIN program_studi ps ON ps.id = s.program_studi_id
-         WHERE ps.id IN (${placeholders}) AND psk.status = 'SUBMITTED'`,
+         WHERE ps.id IN (${placeholders}) AND psk.status = 'SUBMITTED' AND ${notEndedSkripsi("s")}`,
       programStudiIds,
     ),
     db.query(
@@ -60,7 +62,7 @@ async function getPendingActionsByRole(staffUsrId) {
          FROM pengajuan_sidang ps2
          JOIN skripsi s ON s.id = ps2.skripsi_id
          JOIN program_studi ps ON ps.id = s.program_studi_id
-         WHERE ps.id IN (${placeholders}) AND ps2.status = 'WAITING_FOR_DISPOSISI'`,
+         WHERE ps.id IN (${placeholders}) AND ps2.status = 'WAITING_FOR_DISPOSISI' AND ${notEndedSkripsi("s")}`,
       programStudiIds,
     ),
     // Seminar Bisnis Digital bridge: completed Seminar revisi waiting for Kaprodi to forward.
@@ -68,7 +70,7 @@ async function getPendingActionsByRole(staffUsrId) {
       `SELECT COUNT(*) AS c, TIMESTAMPDIFF(DAY, MIN(l.created_at), NOW()) AS oldest
          FROM pengajuan_sk_skripsi_lanjutan l
          JOIN skripsi s ON s.id = l.skripsi_id
-         WHERE s.program_studi_id IN (${placeholders}) AND l.status = 'WAITING_KAPRODI'`,
+         WHERE s.program_studi_id IN (${placeholders}) AND l.status = 'WAITING_KAPRODI' AND ${notEndedSkripsi("s")}`,
       programStudiIds,
     ),
   ]);

@@ -9,6 +9,7 @@ const {
   resolveActiveRevisiStage,
 } = require("../utils/workflowStage");
 const { parseTermQuery, cohortOf, formatTerm } = require("../services/academicTerm.service");
+const { ALASAN_LABEL } = require("../services/akhiriSkripsi.service");
 
 function formatDateTime(value) {
   if (!value) return "";
@@ -643,8 +644,15 @@ exports.exportOverallProgressReport = async (req, res, next) => {
     const outlineStagesByKartu = new Map();
     const skByOutlineId = new Map();
     const skripsiByOutlineId = new Map();
+    const endedByOutlineId = new Map();
 
     if (outlineIds.length > 0) {
+      const [endedRows] = await db.query(
+        `SELECT outline_id, alasan FROM pengakhiran_skripsi WHERE outline_id IN (?)`,
+        [outlineIds],
+      );
+      for (const r of endedRows) endedByOutlineId.set(r.outline_id, r);
+
       const [disposisiRows] = await db.query(
         `SELECT id, outline_id, status, updated_at FROM pengajuan_disposisi_pembimbing WHERE outline_id IN (?)`,
         [outlineIds],
@@ -845,6 +853,16 @@ exports.exportOverallProgressReport = async (req, res, next) => {
       if (!outline) {
         fase = "Belum Memulai";
         status = "";
+      } else if (endedByOutlineId.has(outline.id)) {
+        const skripsiEnded = skripsiByOutlineId.get(outline.id) ?? null;
+        if (skripsiEnded) {
+          judul = skripsiEnded.judul ?? judul;
+          pembimbing1Nidn = skripsiEnded.pembimbing1_nidn ?? pembimbing1Nidn;
+          pembimbing2Nidn = skripsiEnded.pembimbing2_nidn ?? pembimbing2Nidn;
+        }
+        fase = "Diakhiri";
+        detailTahap = ALASAN_LABEL[endedByOutlineId.get(outline.id).alasan] ?? "";
+        status = "DIAKHIRI";
       } else {
         const skripsi = skripsiByOutlineId.get(outline.id) ?? null;
         const belongsToThisOutline = skripsi && skripsi.outline_id === outline.id;
@@ -899,7 +917,7 @@ exports.exportOverallProgressReport = async (req, res, next) => {
 
           if (skripsi.status === "GAGAL") {
             fase = isSeminarSidang ? "Seminar Proposal" : "Sidang";
-            detailTahap = HASIL_SIDANG_LABELS[sidang?.hasil_sidang] ?? "Gagal (Plagiat)";
+            detailTahap = HASIL_SIDANG_LABELS[sidang?.hasil_sidang] ?? "Gagal";
             status = sidang?.hasil_sidang ?? "GAGAL";
           } else if (pengumpulan) {
             fase = pengumpulan.status === "COMPLETED" ? "Selesai" : "Pengumpulan Berkas Final";
