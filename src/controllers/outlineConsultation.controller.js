@@ -14,6 +14,7 @@ const {
 const { getStudentNpm, getLecturerNidn, getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity");
 const { getSkSubmissionPeriod } = require("../services/outlineSubmissionPeriod.service");
 const { getCurrentOutlineId } = require("../services/outline.service");
+const { assertAttemptActive, assertNotEnded } = require("../services/akhiriSkripsi.service");
 const { hasSignature, assertSignatures } = require("../utils/signature");
 const {
   resolveActiveKonsultasiOutlineStage: resolveActiveStage,
@@ -802,8 +803,12 @@ exports.submitMyOutline = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
+    await assertNotEnded(db, { outlineId });
+
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { outlineId });
 
     const [kartuRows] = await conn.query(
       `SELECT k.id, k.is_completed
@@ -1930,6 +1935,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     if (!preStage) {
       return res.status(404).json({ ok: false, message: "Stage not found" });
     }
+    await assertNotEnded(db, { outlineId: preStage.outline_id });
 
     const shouldRequireSignature =
       (preStage.stage === "PEMBIMBING_2" && decisionStatus === "CONTINUE") ||
@@ -1968,6 +1974,8 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { outlineId: preStage.outline_id });
 
     await conn.query(
       `SELECT id FROM kartu_konsultasi_outline WHERE id = ? FOR UPDATE`,

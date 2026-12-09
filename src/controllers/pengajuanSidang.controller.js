@@ -53,6 +53,7 @@ const {
   isKaprodiOfProgramStudi,
 } = require("../utils/identity");
 const { assertSignatures, getStaffSignature } = require("../utils/signature");
+const { assertAttemptActive, assertNotEnded, isAttemptEnded, ENDED_MESSAGE } = require("../services/akhiriSkripsi.service");
 const { BULAN_ROMAWI, formatTanggal, toIsoDate } = require("../utils/dates");
 const { UPLOAD_RULES, validateUpload } = require("../utils/upload");
 const { mimeFromFileName } = require("../utils/mime");
@@ -639,6 +640,8 @@ exports.initPengajuanSidang = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
+    await assertNotEnded(conn, { skripsiId });
+
     const jenis = await resolveJenis(conn, skripsiId);
 
     const skripsiRow = await getSkripsiReadyForSidang(
@@ -712,6 +715,8 @@ exports.initPengajuanSidang = async (req, res, next) => {
 
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { skripsiId });
 
     let sidangId;
     let isNew = false;
@@ -958,6 +963,8 @@ exports.uploadFiles = async (req, res, next) => {
       return res.status(403).json({ ok: false, message: "Forbidden" });
     }
 
+    await assertNotEnded(db, { skripsiId });
+
     const sidang = await getActiveSidang(db, skripsiId);
     if (!sidang) {
       return res
@@ -1032,6 +1039,8 @@ exports.uploadFiles = async (req, res, next) => {
     try {
       await conn.beginTransaction();
       txStarted = true;
+
+      await assertAttemptActive(conn, { skripsiId });
 
       // Re-checked under a lock: a submit or Sekretariat VERIFY may have landed since the read above.
       const [[locked]] = await conn.query(
@@ -1160,8 +1169,12 @@ exports.submitPengajuanSidang = async (req, res, next) => {
       return res.status(409).json({ ok: false, message: registrationBlock });
     }
 
+    await assertNotEnded(conn, { skripsiId });
+
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { skripsiId });
 
     const sidang = await getEditablePengajuanSidang(conn, skripsiId, jenis, {
       forUpdate: true,
@@ -1709,6 +1722,8 @@ exports.initKaprodi = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
+    await assertNotEnded(conn, { skripsiId });
+
     const jenis = await resolveJenis(conn, skripsiId);
 
     if (!(await getSkripsiReadyForSidang(conn, skripsiId, npm, jenis))) {
@@ -1745,6 +1760,7 @@ exports.initKaprodi = async (req, res, next) => {
         if (activeSidang.ujian_ke === 1 && activeSidang.status === "DRAFT") {
           await conn.beginTransaction();
           txStarted = true;
+          await assertAttemptActive(conn, { skripsiId });
           await attachSidangSystemFiles(conn, activeSidang.id, skripsiId);
           await conn.commit();
           txStarted = false;
@@ -1801,6 +1817,8 @@ exports.initKaprodi = async (req, res, next) => {
 
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { skripsiId });
 
     // Auto-create pengajuan_sidang DRAFT if missing (auto-init from konsultasi may have been skipped)
     if (!activeSidang) {
@@ -1970,6 +1988,8 @@ exports.updateKaprodi = async (req, res, next) => {
     if (!(await isSkripsiOwnedBy(db, skripsiId, npm))) {
       return res.status(403).json({ ok: false, message: "Forbidden" });
     }
+
+    await assertNotEnded(db, { skripsiId });
 
     const activeSidangForUpdate = await getActiveSidang(db, skripsiId);
     if (!activeSidangForUpdate) {
@@ -2168,13 +2188,21 @@ exports.updateKaprodi = async (req, res, next) => {
         .json({ ok: false, message: "Tidak ada field yang diupdate" });
     }
 
-    params.push(kaprodi.id);
+    params.push(kaprodi.id, skripsiId);
     const [updateResult] = await db.query(
       `UPDATE pengajuan_sidang_kaprodi SET ${setClauses.join(", ")}, updated_at = CURRENT_TIMESTAMP
-       WHERE id = ? AND status IN ('DRAFT','NEED_REVISION')`,
+       WHERE id = ? AND status IN ('DRAFT','NEED_REVISION')
+         AND NOT EXISTS (
+           SELECT 1 FROM pengakhiran_skripsi pk
+           JOIN skripsi sx ON sx.outline_id = pk.outline_id
+           WHERE sx.id = ?
+         )`,
       params,
     );
     if (updateResult.affectedRows === 0) {
+      if (await isAttemptEnded(db, { skripsiId })) {
+        return res.status(409).json({ ok: false, message: ENDED_MESSAGE });
+      }
       return res.status(409).json({
         ok: false,
         message: "Form sudah dikirim dan sedang ditinjau Kaprodi.",
@@ -2400,6 +2428,8 @@ exports.submitKaprodi = async (req, res, next) => {
       return res.status(403).json({ ok: false, message: "Forbidden" });
     }
 
+    await assertNotEnded(db, { skripsiId });
+
     const jenis = await resolveJenis(db, skripsiId);
     const pengajuan = await getActivePengajuanSidang(db, skripsiId, jenis);
     const registrationBlock =
@@ -2512,6 +2542,8 @@ exports.submitKaprodi = async (req, res, next) => {
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { skripsiId });
 
     const [[locked]] = await conn.query(
       `SELECT * FROM pengajuan_sidang_kaprodi WHERE id = ? FOR UPDATE`,
@@ -2643,6 +2675,8 @@ exports.reviewFileKaprodi = async (req, res, next) => {
     await conn.beginTransaction();
     txStarted = true;
 
+    await assertAttemptActive(conn, { skripsiId });
+
     if (!sidang) {
       await conn.rollback();
       txStarted = false;
@@ -2767,6 +2801,8 @@ exports.reviewKaprodi = async (req, res, next) => {
 
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { skripsiId });
 
     // Same lock order as uploadFiles: pengajuan_sidang first, then the Kaprodi row.
     if (activeSidangForReview) {
@@ -3110,6 +3146,8 @@ exports.updateDisposisi = async (req, res, next) => {
     }
     const kaprodiProgramStudiIds = await getKaprodiProgramStudiIds(staffUsrId);
 
+    await assertNotEnded(db, { skripsiId });
+
     const { pengajuan, kaprodi } = await loadDisposisiTarget(db, skripsiId);
     if (!kaprodi) {
       return res.status(404).json({
@@ -3209,10 +3247,18 @@ exports.updateDisposisi = async (req, res, next) => {
     // Conditional on VALID, so a disposisi sent meanwhile is not overwritten.
     const [result] = await db.query(
       `UPDATE pengajuan_sidang_kaprodi SET ${setClauses}, updated_at = CURRENT_TIMESTAMP
-       WHERE id = ? AND status = 'VALID'`,
-      [...Object.values(updates), kaprodi.id],
+       WHERE id = ? AND status = 'VALID'
+         AND NOT EXISTS (
+           SELECT 1 FROM pengakhiran_skripsi pk
+           JOIN skripsi sx ON sx.outline_id = pk.outline_id
+           WHERE sx.id = ?
+         )`,
+      [...Object.values(updates), kaprodi.id, skripsiId],
     );
     if (result.affectedRows === 0) {
+      if (await isAttemptEnded(db, { skripsiId })) {
+        return res.status(409).json({ ok: false, message: ENDED_MESSAGE });
+      }
       return res.status(409).json({
         ok: false,
         message: "Disposisi sudah dikirim dan tidak dapat diubah lagi",
@@ -3247,6 +3293,8 @@ exports.submitDisposisi = async (req, res, next) => {
         .json({ ok: false, message: "Data dosen tidak valid" });
     }
     const kaprodiProgramStudiIds = await getKaprodiProgramStudiIds(staffUsrId);
+
+    await assertNotEnded(db, { skripsiId });
 
     const { pengajuan, kaprodi } = await loadDisposisiTarget(db, skripsiId);
     if (!kaprodi) {
@@ -3411,6 +3459,8 @@ exports.submitDisposisi = async (req, res, next) => {
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { skripsiId });
 
     // Both rows locked and re-checked: a double submit or an edit since the render gets a 409.
     const [[lockedPengajuan]] = await conn.query(

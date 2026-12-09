@@ -14,6 +14,8 @@ const { getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity"
 const { BULAN_ID } = require("../utils/dates");
 const { SEMINAR_SYARAT, isSeminarTahap } = require("../services/topikSeminar.service");
 
+const { assertAttemptActive, assertNotEnded } = require("../services/akhiriSkripsi.service");
+
 const toBit = (v, fallback = 0) => (v === undefined ? fallback : v ? 1 : 0);
 
 function formatDateId(date) {
@@ -399,7 +401,7 @@ exports.review = async (req, res, next) => {
     // Pastikan pengajuan ini memang milik prodinya Kaprodi
     const [check] = await db.query(
       `
-      SELECT pj.id, pj.program_studi_id, pj.syarat_transkrip, pj.syarat_ktm, pj.syarat_sks_min,
+      SELECT pj.id, pj.outline_id, pj.program_studi_id, pj.syarat_transkrip, pj.syarat_ktm, pj.syarat_sks_min,
              pj.syarat_simulasi_bisnis, pj.syarat_nilai_d, m.tahap_tugas_akhir
       FROM pengajuan_disposisi_pembimbing pj
       INNER JOIN mahasiswa m ON m.npm = pj.npm
@@ -417,6 +419,8 @@ exports.review = async (req, res, next) => {
         message: "Pengajuan tidak ditemukan / bukan wewenang Anda",
       });
     }
+
+    await assertNotEnded(db, { outlineId: check[0].outline_id });
 
     const seminar = isSeminarTahap(check[0].tahap_tugas_akhir);
     // Kaprodi's ticks after this review: a field left out of the body keeps its stored value.
@@ -452,6 +456,8 @@ exports.review = async (req, res, next) => {
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { outlineId: check[0].outline_id });
 
     // The check above ran outside the transaction; re-check under a row lock so a double-clicked
     // or concurrent review can't decide the same submission twice (duplicate PDF + notifications).

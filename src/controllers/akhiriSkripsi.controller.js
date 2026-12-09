@@ -13,7 +13,7 @@ function parseOutlineId(raw) {
 // Only the Kaprodi of the student's prodi; anyone else gets 404, like the outline reads.
 async function loadForKaprodi(req, res) {
   if (!req.user.hasRole("KAPRODI")) {
-    res.status(403).json({ ok: false, message: "Hanya Kaprodi yang dapat mengakhiri skripsi." });
+    res.status(404).json(NOT_FOUND);
     return null;
   }
   const outlineId = parseOutlineId(req.params.id);
