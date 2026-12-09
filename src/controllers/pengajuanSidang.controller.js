@@ -53,7 +53,7 @@ const {
   isKaprodiOfProgramStudi,
 } = require("../utils/identity");
 const { assertSignatures, getStaffSignature } = require("../utils/signature");
-const { assertAttemptActive, assertNotEnded, isAttemptEnded, ENDED_MESSAGE } = require("../services/akhiriSkripsi.service");
+const { assertAttemptActive, assertNotEnded, isAttemptEnded, notEndedSkripsi, ENDED_MESSAGE } = require("../services/akhiriSkripsi.service");
 const { BULAN_ROMAWI, formatTanggal, toIsoDate } = require("../utils/dates");
 const { UPLOAD_RULES, validateUpload } = require("../utils/upload");
 const { mimeFromFileName } = require("../utils/mime");
@@ -1679,13 +1679,16 @@ exports.listForSekretariat = async (req, res, next) => {
          sk.npm,
          sk.program_studi_id,
          prog.nama AS program_studi_nama,
-         COALESCE(lanjutan.judul_seminar, sk.judul) AS judul_skripsi
+         COALESCE(lanjutan.judul_seminar, sk.judul) AS judul_skripsi,
+         pk.created_at AS diakhiri_at,
+         pk.alasan AS diakhiri_alasan
        FROM pengajuan_sidang ps
        LEFT JOIN skripsi sk ON sk.id = ps.skripsi_id
        LEFT JOIN mahasiswa m ON m.npm = sk.npm
        LEFT JOIN program_studi prog ON prog.id = sk.program_studi_id
        LEFT JOIN sidang sd ON sd.pengajuan_sidang_id = ps.id
        LEFT JOIN pengajuan_sk_skripsi_lanjutan lanjutan ON lanjutan.seminar_sidang_id = sd.id
+       LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = sk.outline_id
        ${whereClause}
        ORDER BY ps.submitted_at DESC`,
       params,
@@ -3007,6 +3010,7 @@ exports.listKaprodiSubmissions = async (req, res, next) => {
     if (filterByStatus) {
       conditions.push("psk.status = ?");
       params.push(statusParam);
+      if (statusParam === "SUBMITTED") conditions.push(notEndedSkripsi("s"));
     }
 
     if (tahunAkademik) {
@@ -3059,7 +3063,9 @@ exports.listKaprodiSubmissions = async (req, res, next) => {
          pengajuan_sidang.ujian_ke,
          pengajuan_sidang.sidang_submission_period_id AS submission_period_id,
          ssp.tahun_akademik AS period_tahun_akademik,
-         ssp.periode_akademik AS period_periode_akademik
+         ssp.periode_akademik AS period_periode_akademik,
+         pk.created_at AS diakhiri_at,
+         pk.alasan AS diakhiri_alasan
        FROM pengajuan_sidang_kaprodi psk
        JOIN pengajuan_sidang ON pengajuan_sidang.id = psk.pengajuan_sidang_id
        JOIN skripsi s ON s.id = pengajuan_sidang.skripsi_id
@@ -3068,6 +3074,7 @@ exports.listKaprodiSubmissions = async (req, res, next) => {
        LEFT JOIN sidang_submission_period ssp ON ssp.id = pengajuan_sidang.sidang_submission_period_id
        LEFT JOIN sidang sd ON sd.pengajuan_sidang_id = pengajuan_sidang.id
        LEFT JOIN pengajuan_sk_skripsi_lanjutan lanjutan ON lanjutan.seminar_sidang_id = sd.id
+       LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = s.outline_id
        WHERE ${conditions.join(" AND ")}
        ORDER BY psk.submitted_at DESC${pagination.enabled ? " LIMIT ? OFFSET ?" : ""}`,
       pagination.enabled
@@ -3612,7 +3619,9 @@ exports.listDisposisiForSekretariat = async (req, res, next) => {
          d_pg2.nama AS penguji2_nama,
          d_pb1.nama AS pembimbing1_nama,
          d_pb2.nama AS pembimbing2_nama,
-         psk.disposisi_submitted_at
+         psk.disposisi_submitted_at,
+         pk.created_at AS diakhiri_at,
+         pk.alasan AS diakhiri_alasan
        FROM pengajuan_sidang_kaprodi psk
        JOIN pengajuan_sidang ps2 ON ps2.id = psk.pengajuan_sidang_id
        JOIN skripsi s ON s.id = ps2.skripsi_id
@@ -3624,6 +3633,7 @@ exports.listDisposisiForSekretariat = async (req, res, next) => {
        LEFT JOIN dosen d_pb2 ON d_pb2.nidn = s.pembimbing2_nidn
        LEFT JOIN sidang sd ON sd.pengajuan_sidang_id = ps2.id
        LEFT JOIN pengajuan_sk_skripsi_lanjutan lanjutan ON lanjutan.seminar_sidang_id = sd.id
+       LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = s.outline_id
        WHERE ${conditions.join(" AND ")}
          AND ps2.status IN ('VERIFIED','WAITING_FOR_DISPOSISI','WAITING_FOR_SURAT','COMPLETED')
        ORDER BY psk.disposisi_submitted_at DESC, psk.reviewed_at DESC`,

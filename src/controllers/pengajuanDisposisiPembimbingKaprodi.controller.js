@@ -14,7 +14,7 @@ const { getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity"
 const { BULAN_ID } = require("../utils/dates");
 const { SEMINAR_SYARAT, isSeminarTahap } = require("../services/topikSeminar.service");
 
-const { assertAttemptActive, assertNotEnded } = require("../services/akhiriSkripsi.service");
+const { assertAttemptActive, assertNotEnded, notEnded } = require("../services/akhiriSkripsi.service");
 
 const toBit = (v, fallback = 0) => (v === undefined ? fallback : v ? 1 : 0);
 
@@ -269,6 +269,7 @@ exports.listForKaprodi = async (req, res, next) => {
     if (status) {
       where.push("pj.status = ?");
       params.push(status);
+      if (status === "SUBMITTED" || status === "NEED_REVISION") where.push(notEnded("o"));
     }
 
     const listFrom = `FROM pengajuan_disposisi_pembimbing pj
@@ -295,11 +296,14 @@ exports.listForKaprodi = async (req, res, next) => {
         ps.nama AS program_studi,
         o.submission_period_id,
         o.cohort_tahun_akademik AS period_tahun_akademik,
-        o.cohort_periode_akademik AS period_periode_akademik
+        o.cohort_periode_akademik AS period_periode_akademik,
+        pk.created_at AS diakhiri_at,
+        pk.alasan AS diakhiri_alasan
       FROM pengajuan_disposisi_pembimbing pj
       INNER JOIN outline o ON o.id = pj.outline_id
       INNER JOIN mahasiswa m ON m.npm = pj.npm
       INNER JOIN program_studi ps ON ps.id = m.program_studi_id
+      LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = o.id
       WHERE ${where.join(" AND ")}
       ORDER BY pj.submitted_at DESC${pagination.enabled ? " LIMIT ? OFFSET ?" : ""}
       `,

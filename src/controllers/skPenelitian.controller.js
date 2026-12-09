@@ -1273,6 +1273,8 @@ const LIST_SELECT = `
     sk.submission_period_id,
     o.program_studi_id,
     ps.nama AS program_studi_nama,
+    pk.created_at AS diakhiri_at,
+    pk.alasan AS diakhiri_alasan,
     EXISTS(
       SELECT 1 FROM pengajuan_sk_penelitian_files f
       WHERE f.pengajuan_sk_penelitian_id = sk.id AND f.file_type = 'SK_PENUNJUKAN_PEMBIMBING'
@@ -1292,7 +1294,8 @@ const LIST_SELECT = `
   FROM pengajuan_sk_penelitian sk
   JOIN outline o ON o.id = sk.outline_id
   LEFT JOIN mahasiswa m ON m.npm = o.npm
-  LEFT JOIN program_studi ps ON ps.id = o.program_studi_id`;
+  LEFT JOIN program_studi ps ON ps.id = o.program_studi_id
+  LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = o.id`;
 
 exports.listSkForSekretariat = async (req, res, next) => {
   try {

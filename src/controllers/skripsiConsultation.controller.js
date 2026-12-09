@@ -17,7 +17,7 @@ const {
 const {
   generateKartuPenulisanSkripsiFTI,
 } = require("../services/generateKartuPenulisanSkripsiFTI.js");
-const { assertAttemptActive, assertNotEnded } = require("../services/akhiriSkripsi.service");
+const { assertAttemptActive, assertNotEnded, notEndedSkripsi } = require("../services/akhiriSkripsi.service");
 const { getStudentNpm, getLecturerNidn, getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity");
 const {
   assertSignatures,
@@ -1675,6 +1675,13 @@ exports.listForKaprodi = async (req, res, next) => {
       params.push(String(periodeAkademik));
     }
 
+    if (
+      ["PEMBIMBING_2", "PEMBIMBING_1"].includes(stage) ||
+      ["WAITING_SUBMISSION", "SUBMITTED", "NEED_REVISION"].includes(status)
+    ) {
+      where.push(notEndedSkripsi("sk"));
+    }
+
     const [kartuRows] = await db.query(
       `SELECT
          k.id AS kartu_id, k.skripsi_id, sk.npm,
@@ -1687,7 +1694,9 @@ exports.listForKaprodi = async (req, res, next) => {
          osp.tahun_akademik AS period_tahun_akademik,
          osp.periode_akademik AS period_periode_akademik,
          o.cohort_tahun_akademik,
-         o.cohort_periode_akademik
+         o.cohort_periode_akademik,
+         pk.created_at AS diakhiri_at,
+         pk.alasan AS diakhiri_alasan
        FROM kartu_konsultasi_skripsi k
        JOIN skripsi sk ON sk.id = k.skripsi_id
        LEFT JOIN outline o ON o.id = sk.outline_id
@@ -1697,6 +1706,7 @@ exports.listForKaprodi = async (req, res, next) => {
        LEFT JOIN dosen d2 ON d2.nidn = sk.pembimbing2_nidn
        LEFT JOIN pengajuan_sk_penelitian psk ON psk.outline_id = sk.outline_id
        LEFT JOIN outline_submission_period osp ON osp.id = psk.submission_period_id
+       LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = sk.outline_id
        WHERE ${where.join(" AND ")}
        ORDER BY k.updated_at DESC`,
       params,
