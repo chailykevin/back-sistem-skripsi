@@ -14,6 +14,7 @@ const {
 const { getStudentNpm, getLecturerNidn, getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity");
 const { getSkSubmissionPeriod } = require("../services/outlineSubmissionPeriod.service");
 const { getCurrentOutlineId } = require("../services/outline.service");
+const { assertAttemptActive, assertNotEnded, notEnded } = require("../services/akhiriSkripsi.service");
 const { hasSignature, assertSignatures } = require("../utils/signature");
 const {
   resolveActiveKonsultasiOutlineStage: resolveActiveStage,
@@ -802,8 +803,12 @@ exports.submitMyOutline = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
+    await assertNotEnded(db, { outlineId });
+
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { outlineId });
 
     const [kartuRows] = await conn.query(
       `SELECT k.id, k.is_completed
@@ -1486,6 +1491,13 @@ exports.listForKaprodi = async (req, res, next) => {
       params.push(String(periodeAkademik));
     }
 
+    if (
+      STAGE_FILTERS.includes(stage) ||
+      ["WAITING_SUBMISSION", "SUBMITTED", "NEED_REVISION"].includes(status)
+    ) {
+      where.push(notEnded("o"));
+    }
+
     const [kartuRows] = await db.query(
       `SELECT
          k.id AS kartu_id,
@@ -1505,13 +1517,16 @@ exports.listForKaprodi = async (req, res, next) => {
          k.updated_at,
          o.submission_period_id,
          o.cohort_tahun_akademik AS period_tahun_akademik,
-         o.cohort_periode_akademik AS period_periode_akademik
+         o.cohort_periode_akademik AS period_periode_akademik,
+         pk.created_at AS diakhiri_at,
+         pk.alasan AS diakhiri_alasan
        FROM kartu_konsultasi_outline k
        JOIN outline o ON o.id = k.outline_id
        JOIN mahasiswa m ON m.npm = o.npm
        JOIN program_studi ps ON ps.id = o.program_studi_id
        LEFT JOIN dosen d1 ON d1.nidn = o.pembimbing1_nidn
        LEFT JOIN dosen d2 ON d2.nidn = o.pembimbing2_nidn
+       LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = o.id
        WHERE ${where.join(" AND ")}
        ORDER BY k.updated_at DESC`,
       params,
@@ -1930,6 +1945,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     if (!preStage) {
       return res.status(404).json({ ok: false, message: "Stage not found" });
     }
+    await assertNotEnded(db, { outlineId: preStage.outline_id });
 
     const shouldRequireSignature =
       (preStage.stage === "PEMBIMBING_2" && decisionStatus === "CONTINUE") ||
@@ -1968,6 +1984,8 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { outlineId: preStage.outline_id });
 
     await conn.query(
       `SELECT id FROM kartu_konsultasi_outline WHERE id = ? FOR UPDATE`,

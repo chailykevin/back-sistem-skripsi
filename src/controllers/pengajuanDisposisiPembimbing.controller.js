@@ -9,6 +9,7 @@ const {
   getKaprodiUserIds,
 } = require("../utils/identity");
 const { getCurrentOutlineId } = require("../services/outline.service");
+const { assertAttemptActive, assertNotEnded } = require("../services/akhiriSkripsi.service");
 const { assertSignatures } = require("../utils/signature");
 const { BULAN_ROMAWI } = require("../utils/dates");
 const { mimeFromFileName } = require("../utils/mime");
@@ -143,6 +144,8 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
         message: "Outline tidak ditemukan atau belum diterima Kaprodi",
       });
     }
+
+    await assertNotEnded(db, { outlineId });
 
     const programStudiId = req.user?.programStudiId ?? null;
     if (!programStudiId) {
@@ -308,6 +311,8 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { outlineId });
 
     const nomorSkSuratPengantar = perluSuratPengantar
       ? await generateNomorSkSuratPengantar(conn, programStudiId)
@@ -953,9 +958,17 @@ exports.resubmit = async (req, res, next) => {
       }
     }
 
+    const [[ownRow]] = await db.query(
+      `SELECT outline_id FROM pengajuan_disposisi_pembimbing WHERE id = ? AND npm = ? LIMIT 1`,
+      [id, npm],
+    );
+    if (ownRow) await assertNotEnded(db, { outlineId: ownRow.outline_id });
+
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
+
+    if (ownRow) await assertAttemptActive(conn, { outlineId: ownRow.outline_id });
 
     const [rows] = await conn.query(
       `SELECT id, status, program_studi_id, pembimbing1_diajukan_nidn, pembimbing2_diajukan_nidn,
