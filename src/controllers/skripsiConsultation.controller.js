@@ -17,6 +17,7 @@ const {
 const {
   generateKartuPenulisanSkripsiFTI,
 } = require("../services/generateKartuPenulisanSkripsiFTI.js");
+const { assertAttemptActive, assertNotEnded } = require("../services/akhiriSkripsi.service");
 const { getStudentNpm, getLecturerNidn, getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity");
 const {
   assertSignatures,
@@ -506,6 +507,8 @@ exports.initKartu = async (req, res, next) => {
     await conn.beginTransaction();
     txStarted = true;
 
+    await assertAttemptActive(conn, { skripsiId });
+
     const [skRows] = await conn.query(
       `SELECT psk.id FROM pengajuan_sk_penelitian psk
        JOIN skripsi s ON s.outline_id = psk.outline_id
@@ -747,8 +750,12 @@ exports.submitMyChapter = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
+    await assertNotEnded(db, { skripsiId });
+
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { skripsiId });
 
     const [kartuRows] = await conn.query(
       `SELECT k.* FROM kartu_konsultasi_skripsi k
@@ -1032,6 +1039,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     if (!preStage) {
       return res.status(404).json({ ok: false, message: "Stage not found" });
     }
+    await assertNotEnded(db, { skripsiId: preStage.skripsi_id });
 
     const shouldRequireSignature =
       (preStage.stage === "PEMBIMBING_2" && decisionStatus === "CONTINUE") ||
@@ -1068,6 +1076,8 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { skripsiId: preStage.skripsi_id });
 
     await conn.query(
       `SELECT id FROM kartu_konsultasi_skripsi WHERE id = ? FOR UPDATE`,

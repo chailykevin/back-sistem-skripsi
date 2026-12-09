@@ -62,6 +62,24 @@ async function assertAttemptActive(conn, { outlineId = null, skripsiId = null } 
   return id;
 }
 
+async function isAttemptEnded(queryable, { outlineId = null, skripsiId = null } = {}) {
+  let rows = [];
+  if (outlineId) {
+    [rows] = await queryable.query(`SELECT 1 FROM pengakhiran_skripsi WHERE outline_id = ? LIMIT 1`, [outlineId]);
+  } else if (skripsiId) {
+    [rows] = await queryable.query(
+      `SELECT 1 FROM pengakhiran_skripsi pk JOIN skripsi sk ON sk.outline_id = pk.outline_id
+       WHERE sk.id = ? LIMIT 1`,
+      [skripsiId],
+    );
+  }
+  return rows.length > 0;
+}
+
+async function assertNotEnded(queryable, ids) {
+  if (await isAttemptEnded(queryable, ids)) throw httpError(409, ENDED_MESSAGE);
+}
+
 function addMonths(date, months) {
   const result = new Date(date);
   const day = result.getDate();
@@ -86,12 +104,15 @@ function getSkValidity(sk, { passedSeminar = false, now = new Date() } = {}) {
   };
 }
 
+// With lock, the outline FOR UPDATE is the transaction's first statement, so the plain reads after it
+// see everything committed before the lock. The pengakhiran read is deliberately not FOR SHARE: on a
+// missing row that takes a gap lock, and two concurrent endAttempt INSERTs into the same gap deadlock.
 async function loadAttempt(queryable, outlineId, { lock = false } = {}) {
   const [[outline]] = await queryable.query(
     `SELECT o.id, o.npm, o.status, o.judul, o.program_studi_id,
             o.pembimbing1_nidn, o.pembimbing2_nidn,
             m.nama AS nama_mahasiswa,
-            (SELECT MAX(u.is_active) FROM users u WHERE u.npm = o.npm) AS is_active
+            COALESCE((SELECT MAX(u.is_active) FROM users u WHERE u.npm = o.npm), 1) AS is_active
      FROM outline o
      LEFT JOIN mahasiswa m ON m.npm = o.npm
      WHERE o.id = ?${lock ? " FOR UPDATE OF o" : ""}`,
@@ -100,7 +121,7 @@ async function loadAttempt(queryable, outlineId, { lock = false } = {}) {
   if (!outline) return null;
 
   const [[ended]] = await queryable.query(
-    `SELECT id, alasan, catatan, created_at FROM pengakhiran_skripsi WHERE outline_id = ?${lock ? " FOR SHARE" : ""}`,
+    `SELECT id, alasan, catatan, created_at FROM pengakhiran_skripsi WHERE outline_id = ?`,
     [outlineId],
   );
   const [[skripsi]] = await queryable.query(
@@ -432,6 +453,8 @@ module.exports = {
   notEnded,
   notEndedSkripsi,
   assertAttemptActive,
+  isAttemptEnded,
+  assertNotEnded,
   getSkValidity,
   loadAttempt,
   evaluate,

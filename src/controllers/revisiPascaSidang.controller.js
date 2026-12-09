@@ -46,6 +46,7 @@ const {
   generateFormulirPerubahanJudulSkripsiFTI,
 } = require("../services/generateFormulirPerubahanJudulSkripsiFTI");
 const { revisiStageOrderFor } = require("../utils/workflowStage");
+const { assertAttemptActive, assertNotEnded } = require("../services/akhiriSkripsi.service");
 
 // A Seminar Bisnis Digital has a single penguji (stored as PENGUJI_1), so its chain has 3 stages.
 const stageOrderFor = revisiStageOrderFor;
@@ -499,6 +500,8 @@ exports.initRevisi = async (req, res, next) => {
       });
     }
 
+    await assertNotEnded(db, { skripsiId });
+
     const jenis = await resolveJenis(db, skripsiId);
     const [[sidang]] = await db.query(
       `SELECT s.id, s.status, s.hasil_sidang, s.pengajuan_sidang_id,
@@ -575,6 +578,8 @@ exports.initRevisi = async (req, res, next) => {
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { skripsiId });
 
     let revisiId;
     try {
@@ -665,11 +670,14 @@ exports.submitRevisi = async (req, res, next) => {
     if (uploadError) {
       return res.status(400).json({ ok: false, message: uploadError });
     }
+    await assertNotEnded(db, { skripsiId });
     const jenis = await resolveJenis(db, skripsiId);
 
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { skripsiId });
 
     const [[revisi]] = await conn.query(
       `SELECT rps.*,
@@ -871,6 +879,7 @@ exports.reviewRevisi = async (req, res, next) => {
         return res.status(400).json({ ok: false, message: uploadError });
       }
     }
+    await assertNotEnded(db, { skripsiId });
     const jenis = await resolveJenis(db, skripsiId);
 
     const [[revisi]] = await db.query(
@@ -1067,6 +1076,8 @@ exports.reviewRevisi = async (req, res, next) => {
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { skripsiId });
 
     const [[lockedRevisi]] = await conn.query(
       `SELECT id, is_completed FROM revisi_pasca_sidang WHERE id = ? FOR UPDATE`,

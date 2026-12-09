@@ -2,6 +2,7 @@ const db = require("../db");
 const { insertNotification } = require("../utils/notify");
 const { getKaprodiUserIds } = require("../utils/identity");
 const mahasiswaService = require("./mahasiswa.service");
+const { notEnded, notEndedSkripsi } = require("./akhiriSkripsi.service");
 
 async function notifyKaprodiOfOutline(conn, programStudiId, type, message) {
   for (const userId of await getKaprodiUserIds(conn, programStudiId)) {
@@ -82,14 +83,15 @@ async function createOutline(
   }
 }
 
-// An outline whose skripsi ended GAGAL (Sidang Skripsi GAGAL or Seminar JUDUL_DITOLAK) no
-// longer blocks: the student starts over with a new outline right away.
+// An outline whose skripsi ended GAGAL (Sidang Skripsi GAGAL or Seminar JUDUL_DITOLAK), or whose
+// attempt Kaprodi ended (pengakhiran_skripsi), no longer blocks: the student starts over with a new
+// outline right away.
 async function hasNonRejectedOutline(npm, queryable = db) {
   const [rows] = await queryable.query(
     `SELECT o.id
      FROM outline o
      LEFT JOIN skripsi sk ON sk.outline_id = o.id AND sk.status = 'GAGAL'
-     WHERE o.npm = ? AND o.status <> 'REJECTED' AND sk.id IS NULL
+     WHERE o.npm = ? AND o.status <> 'REJECTED' AND sk.id IS NULL AND ${notEnded("o")}
      LIMIT 1`,
     [npm],
   );
@@ -106,8 +108,8 @@ async function getCurrentOutlineId(npm) {
   return row?.id ?? null;
 }
 
-async function getLatestFailure(npm) {
-  const [[row]] = await db.query(
+async function getLatestClosure(npm) {
+  const [[failure]] = await db.query(
     `SELECT sk.id AS skripsi_id, sk.outline_id, s.hasil_sidang, shp.submitted_at AS verdict_at
      FROM skripsi sk
      JOIN sidang s ON s.skripsi_id = sk.id AND s.hasil_sidang IN ('GAGAL', 'JUDUL_DITOLAK')
@@ -117,24 +119,60 @@ async function getLatestFailure(npm) {
      LIMIT 1`,
     [npm],
   );
-  return row ?? null;
+  const [[ended]] = await db.query(
+    `SELECT pk.outline_id, pk.skripsi_id, pk.alasan, pk.catatan, pk.created_at
+     FROM pengakhiran_skripsi pk
+     JOIN outline o ON o.id = pk.outline_id
+     WHERE o.npm = ?
+     ORDER BY pk.created_at DESC, pk.id DESC
+     LIMIT 1`,
+    [npm],
+  );
+
+  const fromFailure = failure
+    ? {
+        outline_id: failure.outline_id,
+        kind: failure.hasil_sidang,
+        at: failure.verdict_at,
+        catatan: null,
+        skripsi_id: failure.skripsi_id,
+      }
+    : null;
+  const fromEnd = ended
+    ? {
+        outline_id: ended.outline_id,
+        kind: ended.alasan,
+        at: ended.created_at,
+        catatan: ended.catatan,
+        skripsi_id: ended.skripsi_id ?? null,
+      }
+    : null;
+  if (!fromFailure || !fromEnd) return fromFailure ?? fromEnd;
+  return new Date(fromEnd.at).getTime() > new Date(fromFailure.at).getTime() ? fromEnd : fromFailure;
 }
 
-// After a failure the student submits a new outline right away; this only tells the pages
-// which verdict to explain while the failed outline is still the newest.
+// After a failure or an end by Kaprodi the student submits a new outline right away; this only tells
+// the pages what to explain while the closed outline is still the newest. hasilSidang/verdictAt are
+// the pre-existing fields, filled for sidang verdicts only; note is Kaprodi's note, shown to the student.
 async function getRestartStatus(npm) {
-  const failure = await getLatestFailure(npm);
-  if (!failure) return null;
+  const closure = await getLatestClosure(npm);
+  if (!closure) return null;
+  const verdict = closure.kind === "GAGAL" || closure.kind === "JUDUL_DITOLAK";
   return {
-    outlineId: failure.outline_id,
-    hasilSidang: failure.hasil_sidang,
-    verdictAt: failure.verdict_at,
+    outlineId: closure.outline_id,
+    kind: closure.kind,
+    at: closure.at,
+    note: verdict ? null : (closure.catatan ?? null),
+    hasilSidang: verdict ? closure.kind : null,
+    verdictAt: verdict ? closure.at : null,
   };
 }
 
 async function hasActiveSkripsi(npm, queryable = db) {
   const [[activeSkripsi]] = await queryable.query(
-    `SELECT id FROM skripsi WHERE npm = ? AND status = 'IN_PROGRESS' LIMIT 1`,
+    `SELECT s.id FROM skripsi s
+     WHERE s.npm = ? AND s.status = 'IN_PROGRESS' AND ${notEndedSkripsi("s")}
+     LIMIT 1`,
     [npm],
   );
   return Boolean(activeSkripsi);

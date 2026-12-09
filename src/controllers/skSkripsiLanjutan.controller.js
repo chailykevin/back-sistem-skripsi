@@ -12,6 +12,7 @@ const { assertSignatures, getStaffSignature } = require("../utils/signature");
 const { formatTanggal } = require("../utils/dates");
 const { JENIS } = require("../services/sidangScope.service");
 const { nextNomorSk } = require("../services/skNumber.service");
+const { assertAttemptActive } = require("../services/akhiriSkripsi.service");
 const {
   attachSidangSystemFiles,
 } = require("../services/pengajuanSidangSystemFiles.service");
@@ -200,6 +201,8 @@ exports.forward = async (req, res, next) => {
 
     await conn.beginTransaction();
     txStarted = true;
+
+    await assertAttemptActive(conn, { skripsiId });
 
     const [[row]] = await conn.query(
       `SELECT l.id, l.status, sk.program_studi_id, sk.npm, m.nama AS nama_mahasiswa

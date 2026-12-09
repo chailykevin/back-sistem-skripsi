@@ -8,6 +8,7 @@ const {
 const { getSkSubmissionPeriod } = require("./outlineSubmissionPeriod.service");
 const { getOpenPeriod: getOpenSidangPeriod } = require("./sidangSubmissionPeriod.service");
 const { skPenulisanName } = require("./skPenulisan.service");
+const { getSkValidity } = require("./akhiriSkripsi.service");
 const { isSeminarTahap } = require("./topikSeminar.service");
 const {
   CHAPTER_ORDER,
@@ -184,7 +185,7 @@ function previousNonParallel(path, index) {
   return undefined;
 }
 
-function buildSteps({ isSeminar, done, judulDitolak, sidangGagal, repeat }) {
+function buildSteps({ isSeminar, done, judulDitolak, sidangGagal, repeat, ended = false }) {
   const path = isSeminar ? SEMINAR_PATH : SKRIPSI_PATH;
   return path.map((key, index) => {
     const previousKey = previousNonParallel(path, index);
@@ -194,6 +195,7 @@ function buildSteps({ isSeminar, done, judulDitolak, sidangGagal, repeat }) {
       id: index + 1,
       isDone: Boolean(done[key]),
       isLocked:
+        (ended && !done[key]) ||
         (judulDitolak && key === "REVISI_SEMINAR") ||
         (sidangGagal && key === "REVISI") ||
         (previousKey ? !done[previousKey] : false),
@@ -295,7 +297,7 @@ async function loadCycle(npm) {
 
   if (disposisi?.outline_id) {
     const [[sk]] = await db.query(
-      `SELECT id, status, catatan_sekretariat, submission_period_id, jenis_sk, updated_at
+      `SELECT id, status, catatan_sekretariat, submission_period_id, jenis_sk, completed_at, updated_at
        FROM pengajuan_sk_penelitian WHERE outline_id = ? LIMIT 1`,
       [disposisi.outline_id],
     );
@@ -504,7 +506,10 @@ function computeJourneyState(S) {
     }
   }
 
-  const steps = buildSteps({ isSeminar, done, judulDitolak, sidangGagal, repeat: Boolean(ujianUlang) });
+  // An attempt Kaprodi ended keeps its finished steps; everything not done is locked, since every
+  // write on it now answers 409.
+  const ended = S.restart?.kind === "DIBATALKAN" || S.restart?.kind === "SK_KEDALUWARSA";
+  const steps = buildSteps({ isSeminar, done, judulDitolak, sidangGagal, repeat: Boolean(ujianUlang), ended });
   return { isSeminar, judulDitolak, sidangGagal, steps, ujianUlang };
 }
 
@@ -615,6 +620,15 @@ function feedbackOf(role, from, review) {
   };
 }
 
+function skValidityNotice(validity) {
+  if (!validity || !(validity.kedaluwarsa || validity.segeraKedaluwarsa)) return null;
+  return {
+    title: validity.kedaluwarsa ? "SK Penulisan telah kedaluwarsa" : "SK Penulisan segera kedaluwarsa",
+    text: `SK Penulisan berlaku sampai ${formatTanggal(validity.berlakuSampai)}.`,
+    tone: "warning",
+  };
+}
+
 async function resolveNext(S, J) {
   const { cycle, phase, restart } = S;
   const { card, stepHref } = createCardBuilder(S, J);
@@ -624,6 +638,45 @@ async function resolveNext(S, J) {
   const outlineHref = "/student/pengajuan-outline";
 
   // 1. Restart
+  if (restart && (restart.kind === "DIBATALKAN" || restart.kind === "SK_KEDALUWARSA")) {
+    const tanggal = formatTanggal(restart.at);
+    const dibatalkan = restart.kind === "DIBATALKAN";
+    return {
+      signature: "DISPOSISI",
+      next: card("OUTLINE", "Skripsi baru", {
+        actor: you(),
+        title: "Mulai skripsi baru",
+        body: "Skripsi sebelumnya telah diarsipkan. Anda dapat mengajukan outline baru sekarang.",
+        notice: {
+          title: "Skripsi diakhiri oleh Kaprodi",
+          text: dibatalkan
+            ? `Skripsi Anda diakhiri oleh Kaprodi pada ${tanggal} (dibatalkan).`
+            : `Skripsi Anda diakhiri oleh Kaprodi pada ${tanggal} karena masa berlaku SK Penulisan (18 bulan) telah habis.`,
+        },
+        feedback: feedbackOf("Kaprodi", null, { text: restart.note, reviewed_at: restart.at }),
+        checklist: {
+          title: "Persiapan skripsi baru",
+          items: [
+            { label: "Rancang topik dan rumusan masalah baru", state: "current", owner: "YOU" },
+            {
+              label: "Pastikan tanda tangan digital tersimpan",
+              state: S.hasSignature ? "done" : "current",
+              owner: "YOU",
+            },
+            {
+              label: "Pantau periode pengajuan SK Penulisan",
+              note: "Tanggalnya akan muncul di Jadwal Penting",
+              state: "todo",
+              owner: "YOU",
+            },
+          ],
+        },
+        primary: { label: "Ajukan outline baru", href: outlineHref },
+        secondary: { label: "Riwayat skripsi sebelumnya", href: "/student" },
+      }),
+    };
+  }
+
   if (restart) {
     const reason =
       restart.hasilSidang === "GAGAL"
@@ -1150,7 +1203,8 @@ async function resolveNext(S, J) {
             fallback: `${remainingText} belum disetujui. ${FALLBACK}`,
           }
         : undefined;
-    const common = { chapters, ...(deadline ? { deadline } : {}) };
+    const skNotice = skValidityNotice(S.skValidity);
+    const common = { chapters, ...(deadline ? { deadline } : {}), ...(skNotice ? { notice: skNotice } : {}) };
     const chapterLabel = CHAPTER_LABELS[resolved.chapterGroup] ?? "Bab 1";
     if (!resolved.stageRow) {
       return {
@@ -1468,7 +1522,15 @@ function buildSkripsiBlock(S, J) {
       else people.push({ role: label, name: "Ditetapkan saat pengajuan sidang", muted: true });
     }
   }
-  return { skripsi: { judul, people } };
+  const v = S.skValidity;
+  return {
+    skripsi: {
+      judul,
+      people,
+      skBerlakuSampai: v ? iso(v.berlakuSampai) : null,
+      skKedaluwarsa: Boolean(v?.kedaluwarsa),
+    },
+  };
 }
 
 async function buildDates(S, J) {
@@ -1561,8 +1623,17 @@ async function getStudentDashboard(userId) {
   const { outlineId: failedOutlineId, ...restartInfo } = restartRaw ?? {};
   const restart =
     restartRaw && cycle.outline && failedOutlineId === cycle.outline.id
-      ? { hasilSidang: restartInfo.hasilSidang, verdictAt: iso(restartInfo.verdictAt) }
+      ? {
+          kind: restartInfo.kind,
+          at: iso(restartInfo.at),
+          note: restartInfo.note ?? null,
+          hasilSidang: restartInfo.hasilSidang,
+          verdictAt: iso(restartInfo.verdictAt),
+        }
       : null;
+
+  const passedSeminar = phase.sidang.some((x) => x.jenis === SEMINAR && x.hasil_sidang === "JUDUL_DITERIMA");
+  const skValidity = restart ? null : getSkValidity(cycle.sk, { passedSeminar, now: new Date(now) });
 
   const S = {
     now: new Date(now),
@@ -1574,6 +1645,7 @@ async function getStudentDashboard(userId) {
     phase,
     currentJenis,
     restart,
+    skValidity,
     names: new Map(),
   };
 
@@ -1616,7 +1688,7 @@ async function getStudentDashboard(userId) {
 
   let previousSkripsi = null;
   if (restart) {
-    previousSkripsi = { judul: cycle.skripsi?.judul ?? cycle.outline?.judul ?? null, archivedAt: restart.verdictAt };
+    previousSkripsi = { judul: cycle.skripsi?.judul ?? cycle.outline?.judul ?? null, archivedAt: restart.at };
   }
 
   return {
