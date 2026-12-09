@@ -350,4 +350,85 @@ async function run() {
     r = await api("GET", url, kaprodi7);
     check(`GET ${url} -> 200`, r.status === 200, r.body);
   }
+
+  // ---------------------------------------------------------------- diakhiri_* on the lists
+  section("Lists carry diakhiri_at / diakhiri_alasan");
+  const rowsOf = (res) => (Array.isArray(res.data) ? res.data : res.data?.items ?? res.data?.outlines ?? []);
+  const hasEnded = (rows, match, alasan) => {
+    const row = rows.find(match);
+    return !!row && !!row.diakhiri_at && row.diakhiri_alasan === alasan;
+  };
+  const hasPlain = (rows, notMatch) => rows.filter((x) => !notMatch(x)).every((x) => x.diakhiri_at === null && x.diakhiri_alasan === null);
+
+  r = await api("GET", "/kaprodi/outline-consultations", kaprodi9);
+  check("outline-consultations: A has diakhiri DIBATALKAN", r.status === 200 && hasEnded(rowsOf(r), (x) => Number(x.outline_id) === A.id, "DIBATALKAN"), r.status);
+  check("outline-consultations: other rows have null fields", hasPlain(rowsOf(r), (x) => Number(x.outline_id) === A.id));
+  r = await api("GET", "/kaprodi/outline-consultations?stage=PEMBIMBING_2", kaprodi9);
+  check("outline-consultations?stage= excludes ended A", r.status === 200 && !rowsOf(r).some((x) => Number(x.outline_id) === A.id), r.status);
+  r = await api("GET", "/kaprodi/outline-consultations?status=SUBMITTED", kaprodi9);
+  check("outline-consultations?status=SUBMITTED excludes ended A", r.status === 200 && !rowsOf(r).some((x) => Number(x.outline_id) === A.id), r.status);
+
+  r = await api("GET", "/kaprodi/skripsi-consultations", kaprodi7);
+  check("skripsi-consultations: B has diakhiri DIBATALKAN", r.status === 200 && hasEnded(rowsOf(r), (x) => Number(x.skripsi_id) === B.skripsi_id, "DIBATALKAN"), r.status);
+  r = await api("GET", "/kaprodi/skripsi-consultations?stage=PEMBIMBING_2", kaprodi7);
+  check("skripsi-consultations?stage= excludes ended B", r.status === 200 && !rowsOf(r).some((x) => Number(x.skripsi_id) === B.skripsi_id), r.status);
+
+  r = await api("GET", "/kaprodi/sk-penelitian", kaprodi7);
+  check("kaprodi sk-penelitian: C has diakhiri SK_KEDALUWARSA", r.status === 200 && hasEnded(rowsOf(r), (x) => Number(x.outline_id) === C.id, "SK_KEDALUWARSA"), r.status);
+  check("kaprodi sk-penelitian: D has null fields", hasPlain(rowsOf(r), (x) => [B.id, C.id].includes(Number(x.outline_id))) && rowsOf(r).some((x) => Number(x.outline_id) === D.id && x.diakhiri_at === null));
+  const sekretariatUser = await one(
+    `SELECT u.id FROM users u JOIN user_roles ur ON ur.user_id = u.id JOIN roles ro ON ro.id = ur.role_id
+     WHERE ro.code = 'SEKRETARIAT' AND u.is_active = 1 AND ur.is_active = 1 ORDER BY u.id LIMIT 1`,
+  );
+  const sekretariat = sekretariatUser ? await tokenFor(sekretariatUser.id) : null;
+  if (sekretariat) {
+    r = await api("GET", "/sekretariat/sk-penelitian", sekretariat);
+    check("sekretariat sk-penelitian: C has diakhiri SK_KEDALUWARSA", r.status === 200 && hasEnded(rowsOf(r), (x) => Number(x.outline_id) === C.id, "SK_KEDALUWARSA"), r.status);
+    r = await api("GET", "/sekretariat/pengajuan-sidang", sekretariat);
+    check("sekretariat pengajuan-sidang 200, rows have the fields", r.status === 200 && rowsOf(r).every((x) => "diakhiri_at" in x && "diakhiri_alasan" in x), r.status);
+    r = await api("GET", "/sekretariat/disposisi-sidang", sekretariat);
+    check("sekretariat disposisi-sidang 200, rows have the fields", r.status === 200 && rowsOf(r).every((x) => "diakhiri_at" in x && "diakhiri_alasan" in x), r.status);
+    r = await api("GET", "/sekretariat/sk-skripsi-lanjutan", sekretariat);
+    check("sekretariat sk-skripsi-lanjutan 200, rows have the fields", r.status === 200 && rowsOf(r).every((x) => "diakhiri_at" in x && "diakhiri_alasan" in x), r.status);
+    r = await api("GET", "/sekretariat/skripsi", sekretariat);
+    check("sekretariat skripsi: B has diakhiri DIBATALKAN", r.status === 200 && hasEnded(rowsOf(r), (x) => Number(x.id) === B.skripsi_id, "DIBATALKAN"), r.status);
+  } else {
+    check("a Sekretariat account exists", false);
+  }
+
+  r = await api("GET", "/kaprodi/skripsi", kaprodi7);
+  check("kaprodi skripsi: B DIBATALKAN, C SK_KEDALUWARSA", r.status === 200 && hasEnded(rowsOf(r), (x) => Number(x.id) === B.skripsi_id, "DIBATALKAN") && hasEnded(rowsOf(r), (x) => Number(x.id) === C.skripsi_id, "SK_KEDALUWARSA"), r.status);
+  r = await api("GET", "/kaprodi/pengajuan-sidang-kaprodi", kaprodi7);
+  check("kaprodi pengajuan-sidang-kaprodi 200, rows have the fields", r.status === 200 && rowsOf(r).every((x) => "diakhiri_at" in x && "diakhiri_alasan" in x), r.body?.message);
+  r = await api("GET", "/kaprodi/pengajuan-sidang-kaprodi?status=SUBMITTED", kaprodi7);
+  check("kaprodi pengajuan-sidang-kaprodi?status=SUBMITTED 200 and no ended rows", r.status === 200 && rowsOf(r).every((x) => x.diakhiri_at === null), r.body?.message);
+  r = await api("GET", "/kaprodi/sk-skripsi-lanjutan", kaprodi7);
+  check("kaprodi sk-skripsi-lanjutan 200, rows have the fields", r.status === 200 && rowsOf(r).every((x) => "diakhiri_at" in x && "diakhiri_alasan" in x), r.status);
+
+  r = await api("GET", "/outlines", kaprodi7);
+  const outlineRows = r.data?.outlines ?? [];
+  check("GET /outlines: B (latest outline of its student) has diakhiri DIBATALKAN", r.status === 200 && hasEnded(outlineRows, (x) => Number(x.id) === B.id, "DIBATALKAN"), r.body?.message ?? outlineRows.length);
+  r = await api("GET", "/pengajuan-disposisi-pembimbing", kaprodi9);
+  check("kaprodi disposisi list 200, rows have the fields", r.status === 200 && rowsOf(r).every((x) => "diakhiri_at" in x && "diakhiri_alasan" in x), r.body?.message);
+
+  const lecB1 = await tokenFor(await lecturerUserOf(B.p1));
+  r = await api("GET", "/lecturer/skripsi", lecB1);
+  check("lecturer skripsi: B DIBATALKAN", r.status === 200 && hasEnded(rowsOf(r), (x) => Number(x.id) === B.skripsi_id, "DIBATALKAN"), r.status);
+
+  section("Revisi list and summary");
+  const revisi = await api("GET", "/kaprodi/revisi-pasca-sidang", kaprodi7);
+  check("kaprodi revisi 200, rows have the fields", revisi.status === 200 && rowsOf(revisi).every((x) => "diakhiri_at" in x && "diakhiri_alasan" in x), revisi.body?.message);
+  const sm = revisi.body?.summary ?? {};
+  check("revisi summary keeps its keys", ["total", "menungguTtd", "menungguMahasiswa", "selesai"].every((k) => typeof sm[k] === "number"), sm);
+  const live = rowsOf(revisi).filter((x) => !x.diakhiri_at && Number(x.is_completed) === 0);
+  const waitingTtd = live.filter((x) => x.activeStage?.currentStatus === "SUBMITTED").length;
+  const waitingStudent = live.filter((x) => ["WAITING_SUBMISSION", "NEED_REVISION"].includes(x.activeStage?.currentStatus)).length;
+  check("summary.menungguTtd matches the non-ended rows", sm.menungguTtd === waitingTtd, [sm.menungguTtd, waitingTtd]);
+  check("summary.menungguMahasiswa matches the non-ended rows", sm.menungguMahasiswa === waitingStudent, [sm.menungguMahasiswa, waitingStudent]);
+  for (const st of ["MENUNGGU_TTD", "MENUNGGU_MAHASISWA", "PERLU_REVISI", "SELESAI"]) {
+    r = await api("GET", `/kaprodi/revisi-pasca-sidang?status=${st}`, kaprodi7);
+    check(`kaprodi revisi ?status=${st} -> 200`, r.status === 200, r.body?.message);
+  }
+  const lecRevisi = await api("GET", "/lecturer/revisi-pasca-sidang", lecB1);
+  check("lecturer revisi 200, rows have the fields", lecRevisi.status === 200 && rowsOf(lecRevisi).every((x) => "diakhiri_at" in x && "diakhiri_alasan" in x), lecRevisi.body?.message);
 }

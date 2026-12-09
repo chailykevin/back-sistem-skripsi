@@ -387,7 +387,9 @@ async function listOutlinesForKaprodi({
        m.program_studi_id,
        o.submission_period_id,
        o.cohort_tahun_akademik AS period_tahun_akademik,
-       o.cohort_periode_akademik AS period_periode_akademik
+       o.cohort_periode_akademik AS period_periode_akademik,
+       pk.created_at AS diakhiri_at,
+       pk.alasan AS diakhiri_alasan
      FROM outline o
      INNER JOIN mahasiswa m ON m.npm = o.npm
      INNER JOIN (
@@ -395,6 +397,7 @@ async function listOutlinesForKaprodi({
        FROM outline
        GROUP BY npm
      ) latest ON latest.npm = o.npm AND latest.max_id = o.id
+     LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = o.id
      ${whereSql}
      ORDER BY o.created_at DESC${pageSql}`,
     dataParams,

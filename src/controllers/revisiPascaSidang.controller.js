@@ -46,7 +46,7 @@ const {
   generateFormulirPerubahanJudulSkripsiFTI,
 } = require("../services/generateFormulirPerubahanJudulSkripsiFTI");
 const { revisiStageOrderFor } = require("../utils/workflowStage");
-const { assertAttemptActive, assertNotEnded } = require("../services/akhiriSkripsi.service");
+const { assertAttemptActive, assertNotEnded, notEndedSkripsi } = require("../services/akhiriSkripsi.service");
 
 // A Seminar Bisnis Digital has a single penguji (stored as PENGUJI_1), so its chain has 3 stages.
 const stageOrderFor = revisiStageOrderFor;
@@ -1483,7 +1483,9 @@ exports.getLecturerRevisi = async (req, res, next) => {
            WHEN psk_k.penguji1_nidn = ? THEN 'PENGUJI_1'
            WHEN sk.pembimbing2_nidn = ? THEN 'PEMBIMBING_2'
            WHEN sk.pembimbing1_nidn = ? THEN 'PEMBIMBING_1'
-         END AS caller_role
+         END AS caller_role,
+         pk.created_at AS diakhiri_at,
+         pk.alasan AS diakhiri_alasan
        FROM revisi_pasca_sidang rps
        JOIN sidang s ON s.id = rps.sidang_id
        JOIN skripsi sk ON sk.id = s.skripsi_id
@@ -1491,6 +1493,7 @@ exports.getLecturerRevisi = async (req, res, next) => {
        LEFT JOIN pengajuan_sidang_kaprodi psk_k
               ON psk_k.pengajuan_sidang_id = s.pengajuan_sidang_id
        LEFT JOIN pengajuan_sk_skripsi_lanjutan lanjutan ON lanjutan.seminar_sidang_id = s.id
+       LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = sk.outline_id
        WHERE psk_k.penguji2_nidn = ? OR psk_k.penguji1_nidn = ?
           OR sk.pembimbing2_nidn = ? OR sk.pembimbing1_nidn = ?
        ORDER BY rps.created_at DESC`,
@@ -1602,22 +1605,23 @@ exports.getKaprodiRevisi = async (req, res, next) => {
       WHERE rs.revisi_id = rps.id AND rs.current_status != 'APPROVED'
       ORDER BY FIELD(rs.signer_role, 'PENGUJI_2', 'PENGUJI_1', 'PEMBIMBING_2', 'PEMBIMBING_1')
       LIMIT 1)`;
+    const notEndedCondition = notEndedSkripsi("sk");
     const statusCondition =
       status === "SELESAI"
         ? "AND rps.is_completed = 1"
         : status === "PERLU_REVISI"
-          ? `AND rps.is_completed = 0 AND ${activeStageStatus} = 'NEED_REVISION'`
+          ? `AND rps.is_completed = 0 AND ${activeStageStatus} = 'NEED_REVISION' AND ${notEndedCondition}`
           : status === "MENUNGGU_TTD"
-            ? `AND rps.is_completed = 0 AND ${activeStageStatus} = 'SUBMITTED'`
+            ? `AND rps.is_completed = 0 AND ${activeStageStatus} = 'SUBMITTED' AND ${notEndedCondition}`
             : status === "MENUNGGU_MAHASISWA"
-              ? `AND rps.is_completed = 0 AND ${activeStageStatus} IN ('WAITING_SUBMISSION', 'NEED_REVISION')`
+              ? `AND rps.is_completed = 0 AND ${activeStageStatus} IN ('WAITING_SUBMISSION', 'NEED_REVISION') AND ${notEndedCondition}`
               : "";
     // Card counters: the same filters except status and pagination.
     const [[summaryRow]] = await db.query(
       `SELECT
          COUNT(*) AS total,
-         COALESCE(SUM(rps.is_completed = 0 AND ${activeStageStatus} = 'SUBMITTED'), 0) AS menunggu_ttd,
-         COALESCE(SUM(rps.is_completed = 0 AND ${activeStageStatus} IN ('WAITING_SUBMISSION', 'NEED_REVISION')), 0) AS menunggu_mahasiswa,
+         COALESCE(SUM(rps.is_completed = 0 AND ${activeStageStatus} = 'SUBMITTED' AND ${notEndedCondition}), 0) AS menunggu_ttd,
+         COALESCE(SUM(rps.is_completed = 0 AND ${activeStageStatus} IN ('WAITING_SUBMISSION', 'NEED_REVISION') AND ${notEndedCondition}), 0) AS menunggu_mahasiswa,
          COALESCE(SUM(rps.is_completed = 1), 0) AS selesai
        FROM revisi_pasca_sidang rps
        JOIN sidang s ON s.id = rps.sidang_id
@@ -1653,7 +1657,9 @@ exports.getKaprodiRevisi = async (req, res, next) => {
          sk.pembimbing1_nidn, d1.nama AS pembimbing1_nama,
          sk.pembimbing2_nidn, d2.nama AS pembimbing2_nama,
          psk_k.penguji1_nidn, d_pg1.nama AS penguji1_nama,
-         psk_k.penguji2_nidn, d_pg2.nama AS penguji2_nama
+         psk_k.penguji2_nidn, d_pg2.nama AS penguji2_nama,
+         pk.created_at AS diakhiri_at,
+         pk.alasan AS diakhiri_alasan
        FROM revisi_pasca_sidang rps
        JOIN sidang s ON s.id = rps.sidang_id
        JOIN skripsi sk ON sk.id = s.skripsi_id
@@ -1666,6 +1672,7 @@ exports.getKaprodiRevisi = async (req, res, next) => {
        LEFT JOIN dosen d_pg1 ON d_pg1.nidn = psk_k.penguji1_nidn
        LEFT JOIN dosen d_pg2 ON d_pg2.nidn = psk_k.penguji2_nidn
        LEFT JOIN pengajuan_sk_skripsi_lanjutan lanjutan ON lanjutan.seminar_sidang_id = s.id
+       LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = sk.outline_id
        WHERE prog.id IN (${placeholders}) ${searchCondition} ${statusCondition}
        ORDER BY rps.created_at DESC${pagination.enabled ? " LIMIT ? OFFSET ?" : ""}`,
       pagination.enabled

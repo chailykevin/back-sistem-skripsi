@@ -8,13 +8,15 @@ const SELECT_COLS = `s.id, s.npm, s.judul, s.status, s.jalur, s.outline_id, s.pr
   s.pembimbing1_nidn, d1.nama AS pembimbing1_nama,
   s.pembimbing2_nidn, d2.nama AS pembimbing2_nama,
   m.nama AS nama_mahasiswa,
-  s.completed_at, s.created_at, s.updated_at`;
+  s.completed_at, s.created_at, s.updated_at,
+  pk.created_at AS diakhiri_at, pk.alasan AS diakhiri_alasan`;
 
 const SELECT_JOINS = `FROM skripsi s
   LEFT JOIN mahasiswa m ON m.npm = s.npm
   LEFT JOIN program_studi ps ON ps.id = s.program_studi_id
   LEFT JOIN dosen d1 ON d1.nidn = s.pembimbing1_nidn
-  LEFT JOIN dosen d2 ON d2.nidn = s.pembimbing2_nidn`;
+  LEFT JOIN dosen d2 ON d2.nidn = s.pembimbing2_nidn
+  LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = s.outline_id`;
 
 exports.getMySkripsi = async (req, res, next) => {
   try {
