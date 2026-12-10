@@ -10,7 +10,12 @@ const {
   generatePernyataanPenyelesaianSkripsiFTI,
 } = require("../services/generatePernyataanPenyelesaianSkripsiFTI.js");
 const { JENIS } = require("../services/sidangScope.service");
-const { nextNomorSk, previewNomorSk } = require("../services/skNumber.service");
+const {
+  assertExpectedNomorSk,
+  nextNomorSk,
+  parseExpectedNomorSk,
+  previewNomorSk,
+} = require("../services/skNumber.service");
 const {
   generateSuratKeteranganFTI,
 } = require("../services/generateSuratKeteranganFTI.js");
@@ -37,6 +42,7 @@ const {
   getStaffSignature,
 } = require("../utils/signature");
 const { formatTanggal } = require("../utils/dates");
+const { assertDocumentFields } = require("../utils/documentFields");
 const { mimeFromFileName } = require("../utils/mime");
 const { UPLOAD_RULES, validateUpload } = require("../utils/upload");
 const { getSkSubmissionPeriod } = require("../services/outlineSubmissionPeriod.service");
@@ -141,6 +147,44 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now, expectedNo
     },
   ]);
 
+  const skDocumentName = isSeminar
+    ? "SK Penunjukan Pembimbing Seminar Bisnis Digital"
+    : "SK Penunjukan Pembimbing";
+  assertDocumentFields(skDocumentName, [
+    { label: "Nama mahasiswa", value: kartu.nama_mahasiswa },
+    { label: "NPM", value: kartu.npm },
+    { label: "Program studi", value: kartu.program_studi_nama },
+    { label: "Kode program studi", value: ps.ps_kode },
+    { label: "Judul", value: kartu.judul_skripsi },
+    { label: "Nama pembimbing 1", value: kartu.pembimbing1_nama },
+    { label: "Nama pembimbing 2", value: kartu.pembimbing2_nama },
+    { label: "Nama Dekan", value: dekan.nama_dekan },
+  ]);
+  assertDocumentFields("Surat Penyelesaian Skripsi", [
+    { label: "Nama Kaprodi", value: ps.nama_kaprodi },
+  ]);
+
+  let dataPengantar = null;
+  if (pj.perlu_surat_pengantar) {
+    assertDocumentFields("Surat Keterangan", [
+      { label: "Nama perusahaan", value: pj.nama_perusahaan },
+    ]);
+    dataPengantar = await getSuratPengantarPenelitianData(conn, pj.id);
+    if (!dataPengantar) {
+      throw Object.assign(
+        new Error("Data Surat Pengantar Penelitian tidak ditemukan"),
+        { statusCode: 400 },
+      );
+    }
+    assertDocumentFields("Surat Pengantar Penelitian", [
+      { label: "Nomor surat pengantar", value: dataPengantar.nomorSurat },
+      { label: "Nama perusahaan", value: dataPengantar.penerima.namaPerusahaan },
+      { label: "Alamat perusahaan", value: dataPengantar.penerima.alamatPerusahaan },
+      { label: "Judul skripsi", value: dataPengantar.mahasiswa.judulSkripsi },
+      { label: "Nama Kaprodi", value: dataPengantar.ketuaProgramStudi.nama },
+    ]);
+  }
+
   const tanggal = formatTanggal(now);
 
   // Documents without the SK number are rendered before taking the program_studi lock in
@@ -163,7 +207,7 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now, expectedNo
 
   let keteranganBuffer = null;
   let pengantarBuffer = null;
-  if (pj.perlu_surat_pengantar) {
+  if (dataPengantar) {
     keteranganBuffer = await generateSuratKeteranganFTI({
       mahasiswa: {
         nama: kartu.nama_mahasiswa,
@@ -173,7 +217,6 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now, expectedNo
       lokasi: pj.nama_perusahaan ?? "",
       judul: kartu.judul_skripsi,
     });
-    const dataPengantar = await getSuratPengantarPenelitianData(conn, pj.id);
     dataPengantar.tanggalSurat = tanggal;
     pengantarBuffer = await generateSuratPengantarPenelitianFTI(dataPengantar);
   }
@@ -185,16 +228,7 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now, expectedNo
     prodiKode: ps.ps_kode,
     date: now,
   });
-  // Sekretariat verifies with the number the detail page showed; if another SK took it meanwhile
-  // (or the month turned), stop so they see the new number before it is printed.
-  if (expectedNomorSurat && expectedNomorSurat !== nomorSurat) {
-    throw Object.assign(
-      new Error(
-        `Nomor SK berubah dari ${expectedNomorSurat} menjadi ${nomorSurat} karena ada SK lain yang diterbitkan lebih dulu. Periksa nomor baru, lalu verifikasi lagi.`,
-      ),
-      { statusCode: 409 },
-    );
-  }
+  assertExpectedNomorSk(expectedNomorSurat, nomorSurat);
   await conn.query(
     `UPDATE pengajuan_sk_penelitian SET nomor_surat = ? WHERE id = ?`,
     [nomorSurat, sk.id],
@@ -222,13 +256,7 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now, expectedNo
     conn,
     sk.id,
     "SK_PENUNJUKAN_PEMBIMBING",
-    buildStudentFileName(
-      kartu.npm,
-      kartu.nama_mahasiswa,
-      isSeminar
-        ? "SK Penunjukan Pembimbing Seminar Bisnis Digital"
-        : "SK Penunjukan Pembimbing",
-    ),
+    buildStudentFileName(kartu.npm, kartu.nama_mahasiswa, skDocumentName),
     skBuffer,
   );
   await insertGeneratedFile(
@@ -893,12 +921,10 @@ exports.reviewSkPenelitian = async (req, res, next) => {
       return res.status(400).json({ ok: false, message: "Invalid outlineId" });
     }
 
-    const { action, catatanSekretariat, expectedNomorSurat } = req.body ?? {};
-
-    if (expectedNomorSurat != null && typeof expectedNomorSurat !== "string") {
-      return res
-        .status(400)
-        .json({ ok: false, message: "expectedNomorSurat harus berupa teks" });
+    const { action, catatanSekretariat } = req.body ?? {};
+    const expected = parseExpectedNomorSk(req.body?.expectedNomorSurat);
+    if (expected.error) {
+      return res.status(400).json({ ok: false, message: expected.error });
     }
     if (action !== "VERIFY" && action !== "NEED_REVISION") {
       return res.status(400).json({
@@ -1034,7 +1060,7 @@ exports.reviewSkPenelitian = async (req, res, next) => {
       ],
     );
 
-    await generateSkDocuments(conn, sk, outlineId, jenisSk, now, expectedNomorSurat ?? null);
+    await generateSkDocuments(conn, sk, outlineId, jenisSk, now, expected.value);
 
     const [[skripsiSource]] = await conn.query(
       `SELECT o.npm, o.judul AS judul, o.program_studi_id,

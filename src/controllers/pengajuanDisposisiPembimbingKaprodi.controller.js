@@ -15,6 +15,7 @@ const {
   getStaffSignature,
 } = require("../utils/signature");
 const { getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity");
+const { assertDocumentFields } = require("../utils/documentFields");
 const { BULAN_ID } = require("../utils/dates");
 const { SEMINAR_SYARAT, isSeminarTahap } = require("../services/topikSeminar.service");
 
@@ -184,7 +185,35 @@ async function generateAndStoreFormulir(conn, id, catatan) {
     { role: "Kaprodi", nama: rd.kaprodi_nama, signatureImage: kaprodiSignature },
   ]);
 
-  if (isSeminarTahap(rd.tahap_tugas_akhir)) {
+  const seminar = isSeminarTahap(rd.tahap_tugas_akhir);
+  assertDocumentFields(
+    seminar ? "Form Pengajuan Topik Seminar" : "Formulir Pengajuan Disposisi Pembimbing",
+    [
+      { label: "NPM", value: rd.npm },
+      { label: "Nama mahasiswa", value: rd.nama_mahasiswa },
+      { label: "Program studi", value: rd.program_studi_nama },
+      { label: "No HP", value: rd.no_hp },
+      { label: "Judul", value: rd.judul_skripsi },
+      ...(seminar
+        ? []
+        : [
+            { label: "SKS diperoleh", value: rd.mahasiswa_sks },
+            { label: "Nama calon pembimbing 1 yang diajukan", value: rd.pembimbing1_diajukan_nama },
+            { label: "Nama calon pembimbing 2 yang diajukan", value: rd.pembimbing2_diajukan_nama },
+          ]),
+      { label: "Nama pembimbing 1 yang ditetapkan", value: rd.pembimbing1_ditetapkan_nama },
+      { label: "Nama pembimbing 2 yang ditetapkan", value: rd.pembimbing2_ditetapkan_nama },
+      { label: "Nama Kaprodi", value: rd.kaprodi_nama },
+      ...(rd.perlu_surat_pengantar
+        ? [
+            { label: "Nama perusahaan", value: rd.nama_perusahaan },
+            { label: "Alamat perusahaan", value: rd.alamat_perusahaan },
+          ]
+        : []),
+    ],
+  );
+
+  if (seminar) {
     await upsertFileByType(
       conn,
       id,

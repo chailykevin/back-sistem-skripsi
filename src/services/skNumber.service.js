@@ -43,11 +43,15 @@ async function countIssuedSk(queryable, { programStudiId, jenisSk, year, month, 
 }
 
 // The month's first number (sk_nomor_awal, set by Admin for the launch month), 1 by default.
-async function getNomorAwal(queryable, { programStudiId, jenisSk, year, month }) {
+// `lock` for the same reason as countIssuedSk: a plain read would use the issuer's older snapshot
+// and miss a starting number Admin saved while the issuer was rendering its other documents.
+async function getNomorAwal(queryable, { programStudiId, jenisSk, year, month, lock = false }) {
+  const forShare = lock ? "FOR SHARE" : "";
   const [[row]] = await queryable.query(
     `SELECT nomor_awal FROM sk_nomor_awal
      WHERE program_studi_id = ? AND tahun = ? AND bulan = ? AND jenis_sk = ?
-     LIMIT 1`,
+     LIMIT 1
+     ${forShare}`,
     [programStudiId, year, month, jenisSk],
   );
   return row ? Number(row.nomor_awal) : 1;
@@ -71,7 +75,7 @@ async function nextNomorSk(conn, { programStudiId, jenisSk, fakultasKode, prodiK
     programStudiId,
   ]);
   const issued = await countIssuedSk(conn, { programStudiId, jenisSk, year, month, lock: true });
-  const nomorAwal = await getNomorAwal(conn, { programStudiId, jenisSk, year, month });
+  const nomorAwal = await getNomorAwal(conn, { programStudiId, jenisSk, year, month, lock: true });
 
   return formatNomorSk({ seq: issued + nomorAwal, fakultasKode, prodiKode, jenisSk, year, month });
 }
@@ -88,7 +92,30 @@ async function previewNomorSk(queryable, { programStudiId, jenisSk, fakultasKode
   return formatNomorSk({ seq: issued + nomorAwal, fakultasKode, prodiKode, jenisSk, year, month });
 }
 
+// Sekretariat issues an SK with the number its page showed (previewNomorSk). If another SK took it
+// meanwhile, or the month turned, refuse (409, the caller's transaction rolls back) so they see the
+// new number before it is printed. No expected number (an older client) skips the check.
+function assertExpectedNomorSk(expectedNomorSurat, nomorSurat) {
+  if (expectedNomorSurat && expectedNomorSurat !== nomorSurat) {
+    throw Object.assign(
+      new Error(
+        `Nomor SK berubah dari ${expectedNomorSurat} menjadi ${nomorSurat} karena ada SK lain yang diterbitkan lebih dulu. Periksa nomor baru, lalu terbitkan lagi.`,
+      ),
+      { statusCode: 409 },
+    );
+  }
+}
+
+// The request's expectedNomorSurat: { value } (null when absent) or { error } for a non-string.
+function parseExpectedNomorSk(raw) {
+  if (raw == null || raw === "") return { value: null };
+  if (typeof raw !== "string") return { error: "expectedNomorSurat harus berupa teks" };
+  return { value: raw };
+}
+
 module.exports = {
+  assertExpectedNomorSk,
+  parseExpectedNomorSk,
   KODE_SURAT_BY_JENIS,
   countIssuedSk,
   getNomorAwal,

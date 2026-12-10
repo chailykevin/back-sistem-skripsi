@@ -1,5 +1,6 @@
 const { JENIS } = require("./sidangScope.service");
 const { assertSignatures, getStaffSignature } = require("../utils/signature");
+const { assertDocumentFields } = require("../utils/documentFields");
 const {
   generateHalamanPersetujuanJudulDesainSkripsiFTI,
 } = require("./generateHalamanPersetujuanJudulDesainSkripsiFTI.js");
@@ -80,6 +81,16 @@ async function generateHalamanPersetujuanFile(conn, outlineId, { judul } = {}) {
     { role: "Pembimbing 2", nama: row.pembimbing2_nama, signatureImage: pembimbing2Signature },
     { role: "Pembimbing 1", nama: row.pembimbing1_nama, signatureImage: pembimbing1Signature },
     { role: "Kaprodi", nama: row.kaprodi_nama, signatureImage: kaprodiSignature },
+  ]);
+
+  assertDocumentFields("Halaman Persetujuan Judul", [
+    { label: "Nama mahasiswa", value: row.nama_mahasiswa },
+    { label: "NPM", value: row.npm },
+    { label: "Program studi", value: row.program_studi_nama },
+    { label: "Judul skripsi", value: judul ?? row.judul },
+    { label: "Nama pembimbing 1", value: row.pembimbing1_nama },
+    { label: "Nama pembimbing 2", value: row.pembimbing2_nama },
+    { label: "Nama Kaprodi", value: row.kaprodi_nama },
   ]);
 
   const buffer = await generateHalamanPersetujuanJudulDesainSkripsiFTI({

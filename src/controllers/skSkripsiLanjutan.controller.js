@@ -10,8 +10,14 @@ const {
 } = require("../utils/identity");
 const { assertSignatures, getStaffSignature } = require("../utils/signature");
 const { formatTanggal } = require("../utils/dates");
+const { assertDocumentFields } = require("../utils/documentFields");
 const { JENIS } = require("../services/sidangScope.service");
-const { nextNomorSk } = require("../services/skNumber.service");
+const {
+  assertExpectedNomorSk,
+  nextNomorSk,
+  parseExpectedNomorSk,
+  previewNomorSk,
+} = require("../services/skNumber.service");
 const { assertAttemptActive } = require("../services/akhiriSkripsi.service");
 const {
   attachSidangSystemFiles,
@@ -170,6 +176,25 @@ exports.getDetail = async (req, res, next) => {
        WHERE l.skripsi_id = ? LIMIT 1`,
       [skripsiId],
     );
+    // The number "Terbitkan SK" would print now, shown to Sekretariat and sent back as
+    // expectedNomorSurat. Null when the prodi/fakultas codes are missing (issue refuses anyway).
+    let nomorSuratPerkiraan = null;
+    if (row.status === "WAITING_SEKRETARIAT" && req.user.hasRole("SEKRETARIAT")) {
+      const [[kode]] = await db.query(
+        `SELECT ps.kode AS ps_kode, f.kode AS f_kode
+         FROM program_studi ps LEFT JOIN fakultas f ON f.id = ps.fakultas_id
+         WHERE ps.id = ? LIMIT 1`,
+        [row.program_studi_id],
+      );
+      if (kode?.ps_kode && kode?.f_kode) {
+        nomorSuratPerkiraan = await previewNomorSk(db, {
+          programStudiId: row.program_studi_id,
+          jenisSk: JENIS.SKRIPSI,
+          fakultasKode: kode.f_kode,
+          prodiKode: kode.ps_kode,
+        });
+      }
+    }
     // Students never receive scores, here as anywhere else.
     const { rata_seminar, grade_seminar, ...studentRow } = row;
     return res.json({
@@ -180,6 +205,7 @@ exports.getDetail = async (req, res, next) => {
         has_formulir_perubahan_judul: !!row.has_formulir_perubahan_judul,
         has_halaman_pengesahan_seminar: !!halaman,
         has_sk_skripsi: row.status === "COMPLETED",
+        nomor_surat_perkiraan: nomorSuratPerkiraan,
       },
     });
   } catch (err) {
@@ -297,6 +323,10 @@ exports.issue = async (req, res, next) => {
     if (!skripsiId) {
       return res.status(400).json({ ok: false, message: "Invalid skripsiId" });
     }
+    const expected = parseExpectedNomorSk(req.body?.expectedNomorSurat);
+    if (expected.error) {
+      return res.status(400).json({ ok: false, message: expected.error });
+    }
 
     await conn.beginTransaction();
     txStarted = true;
@@ -368,6 +398,17 @@ exports.issue = async (req, res, next) => {
     assertSignatures([
       { role: "Dekan", nama: dekan?.nama, signatureImage: dekanSignature },
     ]);
+    const judul = row.judul_skripsi ?? row.judul_seminar;
+    assertDocumentFields("SK Penunjukan Pembimbing", [
+      { label: "Nama mahasiswa", value: row.nama_mahasiswa },
+      { label: "NPM", value: row.npm },
+      { label: "Program studi", value: row.program_studi_nama },
+      { label: "Kode program studi", value: row.ps_kode },
+      { label: "Judul skripsi", value: judul },
+      { label: "Nama pembimbing 1", value: row.pembimbing1_nama },
+      { label: "Nama pembimbing 2", value: row.pembimbing2_nama },
+      { label: "Nama Dekan", value: dekan?.nama },
+    ]);
 
     const now = new Date();
     const nomorSurat = await nextNomorSk(conn, {
@@ -377,7 +418,7 @@ exports.issue = async (req, res, next) => {
       prodiKode: row.ps_kode,
       date: now,
     });
-    const judul = row.judul_skripsi ?? row.judul_seminar;
+    assertExpectedNomorSk(expected.value, nomorSurat);
     const skBuffer = await generateSuratKeputusanSkripsiFTI({
       nomorSurat,
       programStudi: row.program_studi_nama,
