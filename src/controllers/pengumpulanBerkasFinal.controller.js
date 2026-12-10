@@ -22,6 +22,8 @@ const {
   getDosenSignature,
   getUserSignature,
   getMahasiswaSignature,
+  assertMahasiswaActive,
+  mahasiswaAccountActive,
   staffSignatureExists,
   dosenSignatureExists,
   userSignatureExists,
@@ -211,7 +213,11 @@ async function computeMissingSignatures(ctx, confirmations) {
     if (!(await exists())) missing.push({ role, nama: nama ?? "", kind });
   };
 
-  await check("Mahasiswa", ctx.nama_mahasiswa, "MAHASISWA", () => mahasiswaSignatureExists(db, ctx.npm));
+  if ((await mahasiswaAccountActive(db, ctx.npm)) === false) {
+    missing.push({ role: "Mahasiswa", nama: ctx.nama_mahasiswa ?? "", kind: "MAHASISWA_TIDAK_AKTIF" });
+  } else {
+    await check("Mahasiswa", ctx.nama_mahasiswa, "MAHASISWA", () => mahasiswaSignatureExists(db, ctx.npm));
+  }
   await check("Perpustakaan", "", "PERPUSTAKAAN", () =>
     institutionSignatureExists(db, "PERPUSTAKAAN", confByRole.get("PERPUSTAKAAN")),
   );
@@ -256,6 +262,7 @@ async function generateSuratDoc(queryable, ctx, confirmations, sekprodi = null) 
     getDosenSignature(queryable, ctx.penguji2_nidn),
   ]);
 
+  await assertMahasiswaActive(queryable, ctx.npm, ctx.nama_mahasiswa);
   assertSignatures([
     { role: "Mahasiswa", nama: ctx.nama_mahasiswa, signatureImage: sigMhs },
     { role: "Perpustakaan", signatureImage: sigPerpus },

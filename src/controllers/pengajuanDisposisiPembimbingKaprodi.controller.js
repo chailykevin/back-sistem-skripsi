@@ -9,7 +9,11 @@ const {
 const {
   generateFormPengajuanTopikSeminarFTI,
 } = require("../services/generateFormPengajuanTopikSeminarFTI.js");
-const { assertSignatures, getStaffSignature } = require("../utils/signature");
+const {
+  assertMahasiswaActive,
+  assertSignatures,
+  getStaffSignature,
+} = require("../utils/signature");
 const { getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity");
 const { BULAN_ID } = require("../utils/dates");
 const { SEMINAR_SYARAT, isSeminarTahap } = require("../services/topikSeminar.service");
@@ -174,6 +178,7 @@ async function generateAndStoreFormulir(conn, id, catatan) {
   const rd = reviewDocRows[0] ?? {};
   const kaprodiSignature = await getStaffSignature(conn, rd.kaprodi_staff_usr_id);
 
+  await assertMahasiswaActive(conn, rd.npm, rd.nama_mahasiswa);
   assertSignatures([
     { role: "Mahasiswa", nama: rd.nama_mahasiswa, signatureImage: rd.student_signature },
     { role: "Kaprodi", nama: rd.kaprodi_nama, signatureImage: kaprodiSignature },
