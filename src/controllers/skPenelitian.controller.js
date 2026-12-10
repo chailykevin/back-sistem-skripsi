@@ -10,7 +10,7 @@ const {
   generatePernyataanPenyelesaianSkripsiFTI,
 } = require("../services/generatePernyataanPenyelesaianSkripsiFTI.js");
 const { JENIS } = require("../services/sidangScope.service");
-const { nextNomorSk } = require("../services/skNumber.service");
+const { nextNomorSk, previewNomorSk } = require("../services/skNumber.service");
 const {
   generateSuratKeteranganFTI,
 } = require("../services/generateSuratKeteranganFTI.js");
@@ -31,7 +31,11 @@ const {
   getKaprodiProgramStudiIds,
   isKaprodiOfProgramStudi,
 } = require("../utils/identity");
-const { assertSignatures, getStaffSignature } = require("../utils/signature");
+const {
+  assertMahasiswaActive,
+  assertSignatures,
+  getStaffSignature,
+} = require("../utils/signature");
 const { formatTanggal } = require("../utils/dates");
 const { mimeFromFileName } = require("../utils/mime");
 const { UPLOAD_RULES, validateUpload } = require("../utils/upload");
@@ -55,7 +59,7 @@ async function insertGeneratedFile(conn, skId, fileType, fileName, content) {
 
 // `now` is also the SK's completed_at, so the monthly SK number and the row it is counted by
 // come from the same clock.
-async function generateSkDocuments(conn, sk, outlineId, jenisSk, now) {
+async function generateSkDocuments(conn, sk, outlineId, jenisSk, now, expectedNomorSurat = null) {
   const isSeminar = jenisSk === JENIS.SEMINAR_BISNIS_DIGITAL;
   const [[kartu]] = await conn.query(
     `SELECT o.npm, o.judul AS judul_skripsi, o.program_studi_id,
@@ -126,6 +130,7 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now) {
     [kartu.npm],
   );
 
+  await assertMahasiswaActive(conn, kartu.npm, kartu.nama_mahasiswa);
   assertSignatures([
     { role: "Dekan", nama: dekan.nama_dekan, signatureImage: dekanSignature },
     { role: "Kaprodi", nama: ps.nama_kaprodi, signatureImage: kaprodiSignature },
@@ -180,6 +185,16 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now) {
     prodiKode: ps.ps_kode,
     date: now,
   });
+  // Sekretariat verifies with the number the detail page showed; if another SK took it meanwhile
+  // (or the month turned), stop so they see the new number before it is printed.
+  if (expectedNomorSurat && expectedNomorSurat !== nomorSurat) {
+    throw Object.assign(
+      new Error(
+        `Nomor SK berubah dari ${expectedNomorSurat} menjadi ${nomorSurat} karena ada SK lain yang diterbitkan lebih dulu. Periksa nomor baru, lalu verifikasi lagi.`,
+      ),
+      { statusCode: 409 },
+    );
+  }
   await conn.query(
     `UPDATE pengajuan_sk_penelitian SET nomor_surat = ? WHERE id = ?`,
     [nomorSurat, sk.id],
@@ -239,6 +254,41 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now) {
       pengantarBuffer,
     );
   }
+}
+
+// A BD student still in Seminar Bisnis Digital (per the SIMIKO KRS sync) gets the Seminar SK, and
+// the skripsi record follows the Seminar flow until the SK Skripsi is issued.
+async function jenisSkForOutline(queryable, outlineId) {
+  const [[row]] = await queryable.query(
+    `SELECT m.tahap_tugas_akhir
+     FROM outline o
+     JOIN mahasiswa m ON m.npm = o.npm
+     WHERE o.id = ? LIMIT 1`,
+    [outlineId],
+  );
+  return row?.tahap_tugas_akhir === JENIS.SEMINAR_BISNIS_DIGITAL
+    ? JENIS.SEMINAR_BISNIS_DIGITAL
+    : JENIS.SKRIPSI;
+}
+
+// The SK number VERIFY would print right now, or null when the prodi/fakultas codes are missing
+// (VERIFY would refuse anyway).
+async function previewNomorSkForOutline(queryable, outlineId) {
+  const [[row]] = await queryable.query(
+    `SELECT o.program_studi_id, ps.kode AS ps_kode, f.kode AS f_kode
+     FROM outline o
+     JOIN program_studi ps ON ps.id = o.program_studi_id
+     LEFT JOIN fakultas f ON f.id = ps.fakultas_id
+     WHERE o.id = ? LIMIT 1`,
+    [outlineId],
+  );
+  if (!row?.ps_kode || !row?.f_kode) return null;
+  return previewNomorSk(queryable, {
+    programStudiId: row.program_studi_id,
+    jenisSk: await jenisSkForOutline(queryable, outlineId),
+    fakultasKode: row.f_kode,
+    prodiKode: row.ps_kode,
+  });
 }
 
 const VALID_FILE_TYPES = [
@@ -480,7 +530,8 @@ exports.getSkPenelitian = async (req, res, next) => {
          m.nama AS nama_mahasiswa,
          m.tahap_tugas_akhir,
          o.judul AS judul_skripsi,
-         ps.nama AS program_studi_nama
+         ps.nama AS program_studi_nama,
+         (SELECT MAX(u.is_active) FROM users u WHERE u.npm = o.npm) AS mahasiswa_aktif
        FROM pengajuan_sk_penelitian sk
        JOIN outline o ON o.id = sk.outline_id
        LEFT JOIN mahasiswa m ON m.npm = o.npm
@@ -503,6 +554,12 @@ exports.getSkPenelitian = async (req, res, next) => {
        ORDER BY file_type ASC`,
       [sk.id],
     );
+
+    // Shown to Sekretariat before VERIFY and sent back with it (expectedNomorSurat).
+    sk.nomor_surat_perkiraan =
+      sk.status === "SUBMITTED" && req.user.hasRole("SEKRETARIAT")
+        ? await previewNomorSkForOutline(db, outlineId)
+        : null;
 
     return res.json({ ok: true, data: { sk, files } });
   } catch (err) {
@@ -836,8 +893,13 @@ exports.reviewSkPenelitian = async (req, res, next) => {
       return res.status(400).json({ ok: false, message: "Invalid outlineId" });
     }
 
-    const { action, catatanSekretariat } = req.body ?? {};
+    const { action, catatanSekretariat, expectedNomorSurat } = req.body ?? {};
 
+    if (expectedNomorSurat != null && typeof expectedNomorSurat !== "string") {
+      return res
+        .status(400)
+        .json({ ok: false, message: "expectedNomorSurat harus berupa teks" });
+    }
     if (action !== "VERIFY" && action !== "NEED_REVISION") {
       return res.status(400).json({
         ok: false,
@@ -949,19 +1011,7 @@ exports.reviewSkPenelitian = async (req, res, next) => {
       });
     }
 
-    // A BD student still in Seminar Bisnis Digital (per the SIMIKO KRS sync) gets the Seminar SK,
-    // and the skripsi record follows the Seminar flow until the SK Skripsi is issued.
-    const [[tahapRow]] = await conn.query(
-      `SELECT m.tahap_tugas_akhir
-       FROM outline o
-       JOIN mahasiswa m ON m.npm = o.npm
-       WHERE o.id = ? LIMIT 1`,
-      [outlineId],
-    );
-    const jenisSk =
-      tahapRow?.tahap_tugas_akhir === JENIS.SEMINAR_BISNIS_DIGITAL
-        ? JENIS.SEMINAR_BISNIS_DIGITAL
-        : JENIS.SKRIPSI;
+    const jenisSk = await jenisSkForOutline(conn, outlineId);
 
     const now = new Date();
     await conn.query(
@@ -984,7 +1034,7 @@ exports.reviewSkPenelitian = async (req, res, next) => {
       ],
     );
 
-    await generateSkDocuments(conn, sk, outlineId, jenisSk, now);
+    await generateSkDocuments(conn, sk, outlineId, jenisSk, now, expectedNomorSurat ?? null);
 
     const [[skripsiSource]] = await conn.query(
       `SELECT o.npm, o.judul AS judul, o.program_studi_id,
