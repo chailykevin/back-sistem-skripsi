@@ -16,6 +16,7 @@ const { getSkSubmissionPeriod } = require("../services/outlineSubmissionPeriod.s
 const { getCurrentOutlineId } = require("../services/outline.service");
 const { assertAttemptActive, assertNotEnded, notEnded } = require("../services/akhiriSkripsi.service");
 const { hasSignature, assertSignatures } = require("../utils/signature");
+const { assertDocumentFields } = require("../utils/documentFields");
 const {
   resolveActiveKonsultasiOutlineStage: resolveActiveStage,
 } = require("../utils/workflowStage");
@@ -225,6 +226,18 @@ async function getKartuLogs(queryable, kartuId, { withSignatures = false } = {})
   return logs;
 }
 
+// Every header field the kartu prints; a blank one blocks the final kartu and the preview alike.
+function assertKartuFields(kartu) {
+  assertDocumentFields("Kartu Konsultasi Outline", [
+    { label: "Nama mahasiswa", value: kartu.nama_mahasiswa },
+    { label: "NPM", value: kartu.npm },
+    { label: "Program studi", value: kartu.program_studi_nama },
+    { label: "Judul skripsi", value: kartu.judul_skripsi },
+    { label: "Nama pembimbing 1", value: kartu.pembimbing1_nama },
+    { label: "Nama pembimbing 2", value: kartu.pembimbing2_nama },
+  ]);
+}
+
 function buildKartuPdfData(kartu, logs) {
   return {
     mahasiswa: {
@@ -419,6 +432,7 @@ async function prepareFinalAcceptance(
 // Blocking: the final kartu goes into the SK Penelitian as an auto-verified file, so it must not be
 // stored with a blank header signature or paraf.
 async function renderFinalKartuPdf(kartu, logs) {
+  assertKartuFields(kartu);
   assertSignatures([
     {
       role: "Pembimbing 1",
@@ -1265,6 +1279,7 @@ exports.previewKartuPdf = async (req, res, next) => {
       return res.status(403).json({ ok: false, message: "Forbidden" });
     }
 
+    assertKartuFields(kartu);
     const logs = await getKartuLogs(db, kartu.id, { withSignatures: true });
     const outputBuffer = await generateKartuKonsultasiOutlineFTI(
       buildKartuPdfData(kartu, logs),
