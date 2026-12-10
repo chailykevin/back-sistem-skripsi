@@ -52,7 +52,11 @@ const {
   getKaprodiUserIds,
   isKaprodiOfProgramStudi,
 } = require("../utils/identity");
-const { assertSignatures, getStaffSignature } = require("../utils/signature");
+const {
+  assertMahasiswaActive,
+  assertSignatures,
+  getStaffSignature,
+} = require("../utils/signature");
 const { assertAttemptActive, assertNotEnded, isAttemptEnded, notEndedSkripsi, ENDED_MESSAGE } = require("../services/akhiriSkripsi.service");
 const { BULAN_ROMAWI, formatTanggal, toIsoDate } = require("../utils/dates");
 const { UPLOAD_RULES, validateUpload } = require("../utils/upload");
@@ -505,6 +509,7 @@ async function buildPermohonanSeminar(queryable, skripsiId, kaprodi, { disposisi
   const kaprodiSig = disposisi
     ? await getStaffSignature(queryable, row.kaprodi_staff_usr_id)
     : null;
+  await assertMahasiswaActive(queryable, row.npm, row.nama_mahasiswa);
   assertSignatures([
     { role: "Mahasiswa", nama: row.nama_mahasiswa, signatureImage: row.mahasiswa_sig },
     ...(disposisi
@@ -3409,6 +3414,7 @@ exports.submitDisposisi = async (req, res, next) => {
     // Bisnis Digital has no Lembar Usulan Penguji, so nothing is regenerated or signed for it here.
     if (pengujiRule.studentPicks) {
       const kaprodiSig = await getStaffSignature(db, docData?.kaprodi_staff_usr_id);
+      await assertMahasiswaActive(db, docData?.npm, docData?.nama_mahasiswa);
       assertSignatures([
         { role: "Kaprodi", nama: docData?.nama_kaprodi, signatureImage: kaprodiSig },
         {

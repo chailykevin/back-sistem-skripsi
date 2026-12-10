@@ -56,6 +56,9 @@ app.use("/outline-submission-periods", outlineSubmissionPeriodRoutes);
 const sidangSubmissionPeriodRoutes = require("./routes/sidangSubmissionPeriod.routes");
 app.use("/sidang-submission-periods", sidangSubmissionPeriodRoutes);
 
+const skNomorAwalRoutes = require("./routes/skNomorAwal.routes");
+app.use("/sk-nomor-awal", skNomorAwalRoutes);
+
 const skPenelitianRoutes = require("./routes/skPenelitian.routes");
 app.use("/", skPenelitianRoutes);
 

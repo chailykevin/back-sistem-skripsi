@@ -87,6 +87,34 @@ async function getMahasiswaSignature(queryable, npm) {
   return rows[0]?.signature_image ?? null;
 }
 
+// A mahasiswa account's state: true (active), false (deactivated), or null (no account at all).
+async function mahasiswaAccountActive(queryable, npm) {
+  if (!npm) return null;
+  const [rows] = await queryable.query(
+    `SELECT MAX(is_active) AS is_active FROM users WHERE npm = ?`,
+    [npm],
+  );
+  const value = rows[0]?.is_active;
+  return value == null ? null : Number(value) === 1;
+}
+
+function inactiveMahasiswaMessage(npm, nama) {
+  const who = nama ? `${nama} (${npm})` : npm;
+  return `Akun mahasiswa ${who} tidak aktif karena mata kuliah Skripsi atau Seminar tidak ada di KRS semester ini. Dokumen dapat dibuat setelah KRS mahasiswa diperbaiki dan data mahasiswa disinkronkan ulang oleh admin.`;
+}
+
+// The signature lookups only read active accounts, and the SIMIKO sync deactivates a student whose
+// current KRS has no Skripsi/Seminar. A document someone else triggers for such a student would then
+// fail as "signature missing" although it is saved, so check this first and give the real reason.
+// A student with no account at all is left to the signature check.
+async function assertMahasiswaActive(queryable, npm, nama) {
+  if ((await mahasiswaAccountActive(queryable, npm)) === false) {
+    const err = new Error(inactiveMahasiswaMessage(npm, nama));
+    err.statusCode = 409;
+    throw err;
+  }
+}
+
 // SQL twin of hasSignature for a column: true only when it is a data URL or raw base64 whose
 // length is a multiple of 4. Lets the status reads ask "is there a signature?" without pulling the
 // LONGTEXT blob over the wire.
@@ -165,6 +193,9 @@ module.exports = {
   getDosenSignature,
   getUserSignature,
   getMahasiswaSignature,
+  mahasiswaAccountActive,
+  inactiveMahasiswaMessage,
+  assertMahasiswaActive,
   signatureExistsSql,
   staffSignatureExists,
   dosenSignatureExists,

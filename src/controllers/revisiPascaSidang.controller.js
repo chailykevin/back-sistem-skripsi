@@ -20,10 +20,12 @@ const {
   isKaprodiOfProgramStudi,
 } = require("../utils/identity");
 const {
+  assertMahasiswaActive,
   assertSignatures,
   getStaffSignature,
   staffSignatureExists,
   dosenSignatureExists,
+  mahasiswaAccountActive,
   mahasiswaSignatureExists,
 } = require("../utils/signature");
 const { formatTanggal } = require("../utils/dates");
@@ -163,6 +165,7 @@ async function generateHalamanPengesahanMajelisDoc(conn, sidangRow) {
     getSigByNidn(conn, sidangRow.penguji2_nidn),
   ]);
 
+  await assertMahasiswaActive(conn, sidangRow.npm, sidangRow.nama_mahasiswa);
   assertSignatures([
     {
       role: "Mahasiswa",
@@ -236,6 +239,7 @@ async function generateHalamanPengesahanDekanDoc(conn, sidangRow) {
     getStaffSignature(conn, dekanStaffUsrId),
   ]);
 
+  await assertMahasiswaActive(conn, sidangRow.npm, sidangRow.nama_mahasiswa);
   assertSignatures([
     {
       role: "Mahasiswa",
@@ -347,6 +351,7 @@ async function generateFormulirPerubahanJudulDoc(conn, revisiRow) {
     getStaffSignature(conn, extra?.dekan_staff_usr_id ?? null),
   ]);
 
+  await assertMahasiswaActive(conn, revisiRow.mahasiswa_npm, revisiRow.nama_mahasiswa);
   assertSignatures([
     { role: "Mahasiswa", nama: revisiRow.nama_mahasiswa, signatureImage: sigMhs },
     { role: "Pembimbing 1", nama: revisiRow.pembimbing1_nama, signatureImage: sig1 },
@@ -449,8 +454,12 @@ async function computeMissingSignatures(revisi, stages, jenis) {
       missing.push({ role: need.role, nama: need.nama, kind: "DOSEN" });
     }
   }
-  if (needMahasiswa && !(await mahasiswaSignatureExists(db, revisi.mahasiswa_npm))) {
-    missing.push({ role: "Mahasiswa", nama: revisi.nama_mahasiswa ?? "", kind: "MAHASISWA" });
+  if (needMahasiswa) {
+    if ((await mahasiswaAccountActive(db, revisi.mahasiswa_npm)) === false) {
+      missing.push({ role: "Mahasiswa", nama: revisi.nama_mahasiswa ?? "", kind: "MAHASISWA_TIDAK_AKTIF" });
+    } else if (!(await mahasiswaSignatureExists(db, revisi.mahasiswa_npm))) {
+      missing.push({ role: "Mahasiswa", nama: revisi.nama_mahasiswa ?? "", kind: "MAHASISWA" });
+    }
   }
   if (needDekan || needKaprodi) {
     const [[prodi]] = await db.query(
