@@ -321,10 +321,17 @@ exports.reviewByKaprodi = async (req, res, next) => {
       });
     }
 
-    const kaprodiFile =
-      kaprodiFileOutline != null && String(kaprodiFileOutline).length > 0
-        ? String(kaprodiFileOutline)
-        : null;
+    if (note.length > 5000) {
+      return res.status(400).json({
+        ok: false,
+        message: "Catatan maksimal 5000 karakter",
+      });
+    }
+
+    if (kaprodiFileOutline != null && typeof kaprodiFileOutline !== "string") {
+      return res.status(400).json({ ok: false, message: "File outline Kaprodi tidak valid" });
+    }
+    const kaprodiFile = kaprodiFileOutline ? kaprodiFileOutline : null;
     if (kaprodiFile) {
       const fileError = validateUpload(
         kaprodiFile,
@@ -380,7 +387,10 @@ exports.resubmit = async (req, res, next) => {
   const { judul, fileOutline, fileOutlineName } = req.body;
 
   const judulVal = judul != null ? String(judul).trim() : null;
-  const fileVal = fileOutline != null ? String(fileOutline) : null;
+  if (fileOutline != null && typeof fileOutline !== "string") {
+    return res.status(400).json({ ok: false, message: "File outline tidak valid" });
+  }
+  const fileVal = fileOutline ?? null;
   const fileNameVal =
     fileOutlineName != null ? String(fileOutlineName).trim() : null;
 

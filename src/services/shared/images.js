@@ -69,9 +69,15 @@ async function renderNormalizedSignature(
       .toBuffer();
     return renderSignature(normalized.toString("base64"), alt, className);
   } catch (error) {
-    throw new Error(`Unable to normalize ${alt}: ${error.message}`, {
-      cause: error,
-    });
+    // A stored signature can be valid base64 yet not a usable image (hasSignature only checks the
+    // encoding); that's a data problem the user can fix, not a server failure.
+    throw Object.assign(
+      new Error(
+        `${alt || "Tanda tangan"} tidak dapat dibaca sebagai gambar. Mohon unggah ulang tanda tangan tersebut.`,
+        { cause: error },
+      ),
+      { statusCode: 400 },
+    );
   }
 }
 
