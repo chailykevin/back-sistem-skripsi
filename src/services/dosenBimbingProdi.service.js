@@ -10,10 +10,10 @@ async function listByProgramStudiId(programStudiId) {
   return rows;
 }
 
-async function areEligible(programStudiId, nidns) {
+async function areEligible(programStudiId, nidns, queryable = db) {
   const uniqueNidns = [...new Set(nidns)];
   if (!uniqueNidns.length) return true;
-  const [rows] = await db.query(
+  const [rows] = await queryable.query(
     `SELECT dosen_nidn FROM dosen_bimbing_prodi WHERE program_studi_id = ? AND dosen_nidn IN (${uniqueNidns.map(() => "?").join(", ")})`,
     [programStudiId, ...uniqueNidns],
   );

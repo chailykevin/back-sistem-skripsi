@@ -26,6 +26,15 @@ function base64ByteLength(content) {
 
 // Server-side copy of the upload limits the pages enforce. Returns an error message, or null.
 function validateUpload(content, fileName, rule, label) {
+  if (typeof content !== "string" || content.trim() === "") {
+    return `${label} tidak valid`;
+  }
+  if (fileName != null && typeof fileName !== "string") {
+    return `Nama ${label} tidak valid`;
+  }
+  if (String(fileName ?? "").trim().length > 255) {
+    return `Nama ${label} maksimal 255 karakter`;
+  }
   const ext = path.extname(String(fileName ?? "")).toLowerCase();
   if (!rule.extensions.includes(ext)) {
     return `${label} harus berformat ${rule.label}`;

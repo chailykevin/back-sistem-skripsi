@@ -308,6 +308,19 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
       });
     }
 
+    if (namaPerusahaanVal.length > 255) {
+      return res.status(400).json({
+        ok: false,
+        message: "Nama perusahaan maksimal 255 karakter",
+      });
+    }
+    if (alamatPerusahaanVal.length > 255) {
+      return res.status(400).json({
+        ok: false,
+        message: "Alamat perusahaan maksimal 255 karakter",
+      });
+    }
+
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
@@ -802,6 +815,12 @@ exports.resubmit = async (req, res, next) => {
       fileKtmName,
     } = req.body || {};
 
+    for (const fileValue of [fileTranskrip, fileKtm]) {
+      if (fileValue != null && typeof fileValue !== "string") {
+        return res.status(400).json({ ok: false, message: "File yang diunggah tidak valid" });
+      }
+    }
+
     const noHpVal =
       noHp !== undefined && noHp !== null ? String(noHp).trim() : null;
     if (
@@ -941,6 +960,19 @@ exports.resubmit = async (req, res, next) => {
       });
     }
 
+    if (namaPerusahaanVal && namaPerusahaanVal.length > 255) {
+      return res.status(400).json({
+        ok: false,
+        message: "Nama perusahaan maksimal 255 karakter",
+      });
+    }
+    if (alamatPerusahaanVal && alamatPerusahaanVal.length > 255) {
+      return res.status(400).json({
+        ok: false,
+        message: "Alamat perusahaan maksimal 255 karakter",
+      });
+    }
+
     const nidnsToCheck = [pembimbing1Val, pembimbing2Val].filter(
       (val) => val && val.length > 0,
     );
@@ -1017,6 +1049,14 @@ exports.resubmit = async (req, res, next) => {
         });
       }
     } else {
+      if (!rows[0].syarat_transkrip && !hasNewTranskrip) {
+        await conn.rollback();
+        txStarted = false;
+        return res.status(400).json({
+          ok: false,
+          message: "Unggah ulang dokumen berikut sesuai catatan Kaprodi: File transkrip nilai",
+        });
+      }
       const effectivePembimbing1 =
         pembimbing1Val && pembimbing1Val.length > 0
           ? pembimbing1Val
@@ -1035,10 +1075,11 @@ exports.resubmit = async (req, res, next) => {
         });
       }
       if (
-        !(await dosenBimbingProdiService.areEligible(rows[0].program_studi_id, [
-          effectivePembimbing1,
-          effectivePembimbing2,
-        ]))
+        !(await dosenBimbingProdiService.areEligible(
+          rows[0].program_studi_id,
+          [effectivePembimbing1, effectivePembimbing2],
+          conn,
+        ))
       ) {
         await conn.rollback();
         txStarted = false;

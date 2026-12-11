@@ -1,4 +1,5 @@
-﻿const db = require("../db");
+﻿const crypto = require("crypto");
+const db = require("../db");
 const { insertNotification } = require("../utils/notify");
 const {
   generateSuratKeputusanSkripsiFTI,
@@ -10,7 +11,12 @@ const {
   generatePernyataanPenyelesaianSkripsiFTI,
 } = require("../services/generatePernyataanPenyelesaianSkripsiFTI.js");
 const { JENIS } = require("../services/sidangScope.service");
-const { nextNomorSk } = require("../services/skNumber.service");
+const {
+  assertExpectedNomorSk,
+  nextNomorSk,
+  parseExpectedNomorSk,
+  previewNomorSk,
+} = require("../services/skNumber.service");
 const {
   generateSuratKeteranganFTI,
 } = require("../services/generateSuratKeteranganFTI.js");
@@ -23,7 +29,9 @@ const {
   getSkPenulisanNameForOutline,
   buildStudentFileName,
   generateHalamanPersetujuanFile,
+  halamanPersetujuanFingerprint,
 } = require("../services/skPenulisan.service");
+const { isSeminarStudent } = require("../services/topikSeminar.service");
 const {
   getDekanFakultasIds,
   getStudentNpm,
@@ -31,12 +39,17 @@ const {
   getKaprodiProgramStudiIds,
   isKaprodiOfProgramStudi,
 } = require("../utils/identity");
-const { assertSignatures, getStaffSignature } = require("../utils/signature");
+const {
+  assertMahasiswaActive,
+  assertSignatures,
+  getStaffSignature,
+} = require("../utils/signature");
 const { formatTanggal } = require("../utils/dates");
+const { assertDocumentFields } = require("../utils/documentFields");
 const { mimeFromFileName } = require("../utils/mime");
 const { UPLOAD_RULES, validateUpload } = require("../utils/upload");
 const { getSkSubmissionPeriod } = require("../services/outlineSubmissionPeriod.service");
-const { assertAttemptActive } = require("../services/akhiriSkripsi.service");
+const { assertAttemptActive, assertNotEnded } = require("../services/akhiriSkripsi.service");
 
 const MIME_PDF = "application/pdf";
 
@@ -53,11 +66,15 @@ async function insertGeneratedFile(conn, skId, fileType, fileName, content) {
   );
 }
 
-// `now` is also the SK's completed_at, so the monthly SK number and the row it is counted by
-// come from the same clock.
-async function generateSkDocuments(conn, sk, outlineId, jenisSk, now) {
+const digest = (value) =>
+  value == null ? null : crypto.createHash("sha1").update(String(value)).digest("hex");
+
+// Everything the SK documents print, with the blocking checks (signatures, empty fields). Run with the
+// pool before the transaction (to render) and again with the connection inside it (to fingerprint), so
+// both refuse for the same reasons.
+async function loadSkInputs(queryable, outlineId, jenisSk) {
   const isSeminar = jenisSk === JENIS.SEMINAR_BISNIS_DIGITAL;
-  const [[kartu]] = await conn.query(
+  const [[kartu]] = await queryable.query(
     `SELECT o.npm, o.judul AS judul_skripsi, o.program_studi_id,
             o.pembimbing1_nidn, o.pembimbing2_nidn,
             m.nama AS nama_mahasiswa,
@@ -79,7 +96,7 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now) {
       statusCode: 400,
     });
 
-  const [[pj]] = await conn.query(
+  const [[pj]] = await queryable.query(
     `SELECT id, perlu_surat_pengantar, nama_perusahaan FROM pengajuan_disposisi_pembimbing WHERE outline_id = ? LIMIT 1`,
     [outlineId],
   );
@@ -89,7 +106,7 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now) {
       { statusCode: 400 },
     );
 
-  const [[ps]] = await conn.query(
+  const [[ps]] = await queryable.query(
     `SELECT ps.kode AS ps_kode, ps.kaprodi_staff_usr_id, staf.nama AS nama_kaprodi,
             f.kode AS f_kode, f.dekan_staff_usr_id
      FROM program_studi ps
@@ -110,7 +127,7 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now) {
     );
   }
 
-  const [[dekan]] = await conn.query(
+  const [[dekan]] = await queryable.query(
     `SELECT s.nama AS nama_dekan FROM staf s WHERE s.usr_id = ? LIMIT 1`,
     [ps.dekan_staff_usr_id],
   );
@@ -118,14 +135,15 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now) {
     throw Object.assign(new Error("Dekan belum dikonfigurasi"), {
       statusCode: 400,
     });
-  const dekanSignature = await getStaffSignature(conn, ps.dekan_staff_usr_id);
-  const kaprodiSignature = await getStaffSignature(conn, ps.kaprodi_staff_usr_id);
+  const dekanSignature = await getStaffSignature(queryable, ps.dekan_staff_usr_id);
+  const kaprodiSignature = await getStaffSignature(queryable, ps.kaprodi_staff_usr_id);
 
-  const [[mahasiswaUser]] = await conn.query(
+  const [[mahasiswaUser]] = await queryable.query(
     `SELECT signature_image FROM users WHERE npm = ? AND is_active = 1 LIMIT 1`,
     [kartu.npm],
   );
 
+  await assertMahasiswaActive(queryable, kartu.npm, kartu.nama_mahasiswa);
   assertSignatures([
     { role: "Dekan", nama: dekan.nama_dekan, signatureImage: dekanSignature },
     { role: "Kaprodi", nama: ps.nama_kaprodi, signatureImage: kaprodiSignature },
@@ -136,10 +154,79 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now) {
     },
   ]);
 
+  const skDocumentName = isSeminar
+    ? "SK Penunjukan Pembimbing Seminar Bisnis Digital"
+    : "SK Penunjukan Pembimbing";
+  assertDocumentFields(skDocumentName, [
+    { label: "Nama mahasiswa", value: kartu.nama_mahasiswa },
+    { label: "NPM", value: kartu.npm },
+    { label: "Program studi", value: kartu.program_studi_nama },
+    { label: "Kode program studi", value: ps.ps_kode },
+    { label: "Judul", value: kartu.judul_skripsi },
+    { label: "Nama pembimbing 1", value: kartu.pembimbing1_nama },
+    { label: "Nama pembimbing 2", value: kartu.pembimbing2_nama },
+    { label: "Nama Dekan", value: dekan.nama_dekan },
+  ]);
+  assertDocumentFields("Surat Penyelesaian Skripsi", [
+    { label: "Nama Kaprodi", value: ps.nama_kaprodi },
+  ]);
+
+  let dataPengantar = null;
+  if (pj.perlu_surat_pengantar) {
+    assertDocumentFields("Surat Keterangan", [
+      { label: "Nama perusahaan", value: pj.nama_perusahaan },
+    ]);
+    dataPengantar = await getSuratPengantarPenelitianData(queryable, pj.id);
+    if (!dataPengantar) {
+      throw Object.assign(
+        new Error("Data Surat Pengantar Penelitian tidak ditemukan"),
+        { statusCode: 400 },
+      );
+    }
+    assertDocumentFields("Surat Pengantar Penelitian", [
+      { label: "Nomor surat pengantar", value: dataPengantar.nomorSurat },
+      { label: "Nama perusahaan", value: dataPengantar.penerima.namaPerusahaan },
+      { label: "Alamat perusahaan", value: dataPengantar.penerima.alamatPerusahaan },
+      { label: "Judul skripsi", value: dataPengantar.mahasiswa.judulSkripsi },
+      { label: "Nama Kaprodi", value: dataPengantar.ketuaProgramStudi.nama },
+    ]);
+  }
+
+  return {
+    skDocumentName,
+    kartu,
+    pj,
+    ps,
+    dekan,
+    dekanSignature,
+    kaprodiSignature,
+    mahasiswaSignature: mahasiswaUser?.signature_image ?? null,
+    dataPengantar,
+  };
+}
+
+// What the transaction compares with the inputs the documents were rendered from: any printed field,
+// the codes behind the SK number, or a signature changing in between.
+function skInputsFingerprint(inputs, jenisSk) {
+  return JSON.stringify({
+    jenisSk,
+    kartu: inputs.kartu,
+    pj: { id: inputs.pj.id, perlu: inputs.pj.perlu_surat_pengantar, nama: inputs.pj.nama_perusahaan },
+    ps: inputs.ps,
+    dekan: inputs.dekan,
+    signatures: [inputs.dekanSignature, inputs.kaprodiSignature, inputs.mahasiswaSignature].map(digest),
+    pengantar: digest(JSON.stringify(inputs.dataPengantar)),
+  });
+}
+
+// Renders every document VERIFY stores. `now` is also the SK's completed_at, so the month printed in
+// the number and the row it is counted by come from the same clock; `nomorSurat` is the number the
+// transaction must still get under the lock, or it refuses.
+async function renderSkDocuments(inputs, { jenisSk, now, nomorSurat }) {
+  const isSeminar = jenisSk === JENIS.SEMINAR_BISNIS_DIGITAL;
+  const { skDocumentName, kartu, pj, ps, dekan, dekanSignature, kaprodiSignature, mahasiswaSignature } = inputs;
   const tanggal = formatTanggal(now);
 
-  // Documents without the SK number are rendered before taking the program_studi lock in
-  // nextNomorSk, so other numbering in this prodi doesn't wait on them.
   const penyelesaianBuffer = await generatePernyataanPenyelesaianSkripsiFTI({
     mahasiswa: {
       nama: kartu.nama_mahasiswa,
@@ -147,7 +234,7 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now) {
       alamat: "",
       noHp: "",
       judulSkripsi: kartu.judul_skripsi,
-      signatureBase64: mahasiswaUser?.signature_image ?? null,
+      signatureBase64: mahasiswaSignature,
     },
     ketuaProgramStudi: {
       nama: ps.nama_kaprodi ?? "",
@@ -158,7 +245,7 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now) {
 
   let keteranganBuffer = null;
   let pengantarBuffer = null;
-  if (pj.perlu_surat_pengantar) {
+  if (inputs.dataPengantar) {
     keteranganBuffer = await generateSuratKeteranganFTI({
       mahasiswa: {
         nama: kartu.nama_mahasiswa,
@@ -168,22 +255,11 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now) {
       lokasi: pj.nama_perusahaan ?? "",
       judul: kartu.judul_skripsi,
     });
-    const dataPengantar = await getSuratPengantarPenelitianData(conn, pj.id);
-    dataPengantar.tanggalSurat = tanggal;
-    pengantarBuffer = await generateSuratPengantarPenelitianFTI(dataPengantar);
+    pengantarBuffer = await generateSuratPengantarPenelitianFTI({
+      ...inputs.dataPengantar,
+      tanggalSurat: tanggal,
+    });
   }
-
-  const nomorSurat = await nextNomorSk(conn, {
-    programStudiId: kartu.program_studi_id,
-    jenisSk,
-    fakultasKode: ps.f_kode,
-    prodiKode: ps.ps_kode,
-    date: now,
-  });
-  await conn.query(
-    `UPDATE pengajuan_sk_penelitian SET nomor_surat = ? WHERE id = ?`,
-    [nomorSurat, sk.id],
-  );
 
   const dataSuratKeputusan = {
     nomorSurat,
@@ -203,42 +279,68 @@ async function generateSkDocuments(conn, sk, outlineId, jenisSk, now) {
         judulSkripsi: kartu.judul_skripsi,
       });
 
-  await insertGeneratedFile(
-    conn,
-    sk.id,
-    "SK_PENUNJUKAN_PEMBIMBING",
-    buildStudentFileName(
-      kartu.npm,
-      kartu.nama_mahasiswa,
-      isSeminar
-        ? "SK Penunjukan Pembimbing Seminar Bisnis Digital"
-        : "SK Penunjukan Pembimbing",
-    ),
-    skBuffer,
-  );
-  await insertGeneratedFile(
-    conn,
-    sk.id,
-    "SURAT_PENYELESAIAN_SKRIPSI",
-    buildStudentFileName(kartu.npm, kartu.nama_mahasiswa, "Surat Penyelesaian Skripsi"),
-    penyelesaianBuffer,
-  );
+  const files = [
+    {
+      fileType: "SK_PENUNJUKAN_PEMBIMBING",
+      fileName: buildStudentFileName(kartu.npm, kartu.nama_mahasiswa, skDocumentName),
+      buffer: skBuffer,
+    },
+    {
+      fileType: "SURAT_PENYELESAIAN_SKRIPSI",
+      fileName: buildStudentFileName(kartu.npm, kartu.nama_mahasiswa, "Surat Penyelesaian Skripsi"),
+      buffer: penyelesaianBuffer,
+    },
+  ];
   if (keteranganBuffer) {
-    await insertGeneratedFile(
-      conn,
-      sk.id,
-      "SURAT_KETERANGAN",
-      `Surat_Keterangan_${kartu.npm}.pdf`,
-      keteranganBuffer,
-    );
-    await insertGeneratedFile(
-      conn,
-      sk.id,
-      "SURAT_PENGANTAR_PENELITIAN",
-      `Surat_Pengantar_Penelitian_${kartu.npm}.pdf`,
-      pengantarBuffer,
+    files.push(
+      {
+        fileType: "SURAT_KETERANGAN",
+        fileName: `Surat_Keterangan_${kartu.npm}.pdf`,
+        buffer: keteranganBuffer,
+      },
+      {
+        fileType: "SURAT_PENGANTAR_PENELITIAN",
+        fileName: `Surat_Pengantar_Penelitian_${kartu.npm}.pdf`,
+        buffer: pengantarBuffer,
+      },
     );
   }
+  return files;
+}
+
+// A BD student still in Seminar Bisnis Digital (per the SIMIKO KRS sync) gets the Seminar SK, and
+// the skripsi record follows the Seminar flow until the SK Skripsi is issued.
+async function jenisSkForOutline(queryable, outlineId) {
+  const [[row]] = await queryable.query(
+    `SELECT m.tahap_tugas_akhir
+     FROM outline o
+     JOIN mahasiswa m ON m.npm = o.npm
+     WHERE o.id = ? LIMIT 1`,
+    [outlineId],
+  );
+  return row?.tahap_tugas_akhir === JENIS.SEMINAR_BISNIS_DIGITAL
+    ? JENIS.SEMINAR_BISNIS_DIGITAL
+    : JENIS.SKRIPSI;
+}
+
+// The SK number VERIFY would print right now, or null when the prodi/fakultas codes are missing
+// (VERIFY would refuse anyway).
+async function previewNomorSkForOutline(queryable, outlineId) {
+  const [[row]] = await queryable.query(
+    `SELECT o.program_studi_id, ps.kode AS ps_kode, f.kode AS f_kode
+     FROM outline o
+     JOIN program_studi ps ON ps.id = o.program_studi_id
+     LEFT JOIN fakultas f ON f.id = ps.fakultas_id
+     WHERE o.id = ? LIMIT 1`,
+    [outlineId],
+  );
+  if (!row?.ps_kode || !row?.f_kode) return null;
+  return previewNomorSk(queryable, {
+    programStudiId: row.program_studi_id,
+    jenisSk: await jenisSkForOutline(queryable, outlineId),
+    fakultasKode: row.f_kode,
+    prodiKode: row.ps_kode,
+  });
 }
 
 const VALID_FILE_TYPES = [
@@ -271,6 +373,15 @@ const REQUIRED_FILE_TYPES = [
 // System-generated/approved files are inserted VERIFIED; only these are reviewable or re-uploadable
 const REVIEWABLE_FILE_TYPES = ["TRANSKRIP_NILAI"];
 const VALID_FILE_STATUSES = ["SUBMITTED", "NEED_REUPLOAD", "VERIFIED"];
+
+async function findUnverifiedRequiredFiles(queryable, skId) {
+  const [rows] = await queryable.query(
+    `SELECT file_type, status FROM pengajuan_sk_penelitian_files WHERE pengajuan_sk_penelitian_id = ?`,
+    [skId],
+  );
+  const statusByType = Object.fromEntries(rows.map((r) => [r.file_type, r.status]));
+  return REQUIRED_FILE_TYPES.filter((t) => statusByType[t] !== "VERIFIED");
+}
 
 async function upsertSkFile(
   conn,
@@ -351,7 +462,7 @@ async function notifySekretariat(conn, type, message) {
 }
 
 exports.initSkPenelitian = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (req.user.userType !== "STUDENT") {
@@ -363,7 +474,7 @@ exports.initSkPenelitian = async (req, res, next) => {
 
     const outlineId = parseOutlineId(req);
     if (!outlineId) {
-      return res.status(400).json({ ok: false, message: "Invalid outlineId" });
+      return res.status(400).json({ ok: false, message: "ID outline tidak valid" });
     }
 
     const npm = await getStudentNpm(req.user.id);
@@ -373,7 +484,7 @@ exports.initSkPenelitian = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
-    const [outlineRows] = await conn.query(
+    const [outlineRows] = await db.query(
       `SELECT id FROM outline WHERE id = ? AND npm = ? AND status = 'ACCEPTED' LIMIT 1`,
       [outlineId, npm],
     );
@@ -383,7 +494,7 @@ exports.initSkPenelitian = async (req, res, next) => {
         .json({ ok: false, message: "Outline tidak ditemukan" });
     }
 
-    const [kartuRows] = await conn.query(
+    const [kartuRows] = await db.query(
       `SELECT k.id FROM kartu_konsultasi_outline k
        WHERE k.outline_id = ? AND k.is_completed = 1
        LIMIT 1`,
@@ -396,9 +507,9 @@ exports.initSkPenelitian = async (req, res, next) => {
       });
     }
 
-    const skName = await getSkPenulisanNameForOutline(conn, outlineId);
+    const skName = await getSkPenulisanNameForOutline(db, outlineId);
 
-    const [existingRows] = await conn.query(
+    const [existingRows] = await db.query(
       `SELECT id FROM pengajuan_sk_penelitian WHERE outline_id = ? LIMIT 1`,
       [outlineId],
     );
@@ -408,15 +519,43 @@ exports.initSkPenelitian = async (req, res, next) => {
         .json({ ok: false, message: `${skName} sudah dibuat` });
     }
 
-    const { message: periodMessage } = await getSkSubmissionPeriod(conn);
+    const { message: periodMessage } = await getSkSubmissionPeriod(db);
     if (periodMessage) {
       return res.status(409).json({ ok: false, message: periodMessage });
     }
 
+    await assertNotEnded(db, { outlineId });
+
+    // Rendered before the transaction so Chromium never runs while the outline is locked; the
+    // transaction compares the fingerprint of everything the page prints and refuses if it moved.
+    const halaman = await generateHalamanPersetujuanFile(db, outlineId);
+
+    conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
     await assertAttemptActive(conn, { outlineId });
+
+    const [existingNow] = await conn.query(
+      `SELECT id FROM pengajuan_sk_penelitian WHERE outline_id = ? LIMIT 1`,
+      [outlineId],
+    );
+    if (existingNow.length > 0) {
+      await conn.rollback();
+      txStarted = false;
+      return res
+        .status(409)
+        .json({ ok: false, message: `${skName} sudah dibuat` });
+    }
+
+    if ((await halamanPersetujuanFingerprint(conn, outlineId)) !== halaman.fingerprint) {
+      await conn.rollback();
+      txStarted = false;
+      return res.status(409).json({
+        ok: false,
+        message: "Data berubah saat sedang diproses. Silakan muat ulang dan coba lagi.",
+      });
+    }
 
     const [ins] = await conn.query(
       `INSERT INTO pengajuan_sk_penelitian (outline_id, status) VALUES (?, 'DRAFT')`,
@@ -424,7 +563,6 @@ exports.initSkPenelitian = async (req, res, next) => {
     );
     const skId = ins.insertId;
 
-    const halaman = await generateHalamanPersetujuanFile(conn, outlineId);
     await conn.query(
       `INSERT INTO pengajuan_sk_penelitian_files
          (pengajuan_sk_penelitian_id, file_type, file_name, mime_type, file_content, source, status)
@@ -442,7 +580,7 @@ exports.initSkPenelitian = async (req, res, next) => {
     });
   } catch (err) {
     try {
-      if (txStarted) await conn.rollback();
+      if (conn && txStarted) await conn.rollback();
     } catch (_) {}
     // A double-clicked init loses to the first one on uq_sk_outline_id.
     if (err?.code === "ER_DUP_ENTRY") {
@@ -452,7 +590,7 @@ exports.initSkPenelitian = async (req, res, next) => {
     }
     next(err);
   } finally {
-    conn.release();
+    if (conn) conn.release();
   }
 };
 
@@ -460,7 +598,7 @@ exports.getSkPenelitian = async (req, res, next) => {
   try {
     const outlineId = parseOutlineId(req);
     if (!outlineId) {
-      return res.status(400).json({ ok: false, message: "Invalid outlineId" });
+      return res.status(400).json({ ok: false, message: "ID outline tidak valid" });
     }
 
     const access = await checkSkReadAccess(req, outlineId);
@@ -470,7 +608,7 @@ exports.getSkPenelitian = async (req, res, next) => {
         .json({ ok: false, message: "SK Penulisan tidak ditemukan" });
     }
     if (!access.allowed) {
-      return res.status(403).json({ ok: false, message: "Forbidden" });
+      return res.status(403).json({ ok: false, message: "Anda tidak memiliki akses" });
     }
 
     const [skRows] = await db.query(
@@ -480,7 +618,8 @@ exports.getSkPenelitian = async (req, res, next) => {
          m.nama AS nama_mahasiswa,
          m.tahap_tugas_akhir,
          o.judul AS judul_skripsi,
-         ps.nama AS program_studi_nama
+         ps.nama AS program_studi_nama,
+         (SELECT MAX(u.is_active) FROM users u WHERE u.npm = o.npm) AS mahasiswa_aktif
        FROM pengajuan_sk_penelitian sk
        JOIN outline o ON o.id = sk.outline_id
        LEFT JOIN mahasiswa m ON m.npm = o.npm
@@ -504,6 +643,12 @@ exports.getSkPenelitian = async (req, res, next) => {
       [sk.id],
     );
 
+    // Shown to Sekretariat before VERIFY and sent back with it (expectedNomorSurat).
+    sk.nomor_surat_perkiraan =
+      sk.status === "SUBMITTED" && req.user.hasRole("SEKRETARIAT")
+        ? await previewNomorSkForOutline(db, outlineId)
+        : null;
+
     return res.json({ ok: true, data: { sk, files } });
   } catch (err) {
     next(err);
@@ -511,7 +656,7 @@ exports.getSkPenelitian = async (req, res, next) => {
 };
 
 exports.submitSkPenelitian = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (req.user.userType !== "STUDENT") {
@@ -522,7 +667,7 @@ exports.submitSkPenelitian = async (req, res, next) => {
 
     const outlineId = parseOutlineId(req);
     if (!outlineId) {
-      return res.status(400).json({ ok: false, message: "Invalid outlineId" });
+      return res.status(400).json({ ok: false, message: "ID outline tidak valid" });
     }
 
     const npm = await getStudentNpm(req.user.id);
@@ -532,6 +677,7 @@ exports.submitSkPenelitian = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
+    conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
@@ -713,16 +859,16 @@ exports.submitSkPenelitian = async (req, res, next) => {
     return res.json({ ok: true, message: `${skName} berhasil diajukan` });
   } catch (err) {
     try {
-      if (txStarted) await conn.rollback();
+      if (conn && txStarted) await conn.rollback();
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    if (conn) conn.release();
   }
 };
 
 exports.reviewSkFile = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (!req.user.hasRole("SEKRETARIAT")) {
@@ -734,7 +880,7 @@ exports.reviewSkFile = async (req, res, next) => {
 
     const outlineId = parseOutlineId(req);
     if (!outlineId) {
-      return res.status(400).json({ ok: false, message: "Invalid outlineId" });
+      return res.status(400).json({ ok: false, message: "ID outline tidak valid" });
     }
 
     const fileType = req.params.fileType;
@@ -755,6 +901,14 @@ exports.reviewSkFile = async (req, res, next) => {
       });
     }
 
+    const catatan = catatanSekretariat ? String(catatanSekretariat).trim() : null;
+    if (catatan && catatan.length > 5000) {
+      return res
+        .status(400)
+        .json({ ok: false, message: "Catatan maksimal 5000 karakter" });
+    }
+
+    conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
@@ -794,11 +948,7 @@ exports.reviewSkFile = async (req, res, next) => {
 
     await conn.query(
       `UPDATE pengajuan_sk_penelitian_files SET status = ?, catatan_sekretariat = ? WHERE id = ?`,
-      [
-        status,
-        catatanSekretariat ? String(catatanSekretariat).trim() : null,
-        fileRow.id,
-      ],
+      [status, catatan, fileRow.id],
     );
 
     await conn.commit();
@@ -810,18 +960,18 @@ exports.reviewSkFile = async (req, res, next) => {
     });
   } catch (err) {
     try {
-      if (txStarted) await conn.rollback();
+      if (conn && txStarted) await conn.rollback();
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    if (conn) conn.release();
   }
 };
 
 // Sekretariat's final decision: VERIFY or NEED_REVISION. There is no reject (decided 2026-11-12):
 // a rejected SK left the student with an ACCEPTED outline they could neither restart nor re-submit.
 exports.reviewSkPenelitian = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (!req.user.hasRole("SEKRETARIAT")) {
@@ -833,15 +983,18 @@ exports.reviewSkPenelitian = async (req, res, next) => {
 
     const outlineId = parseOutlineId(req);
     if (!outlineId) {
-      return res.status(400).json({ ok: false, message: "Invalid outlineId" });
+      return res.status(400).json({ ok: false, message: "ID outline tidak valid" });
     }
 
     const { action, catatanSekretariat } = req.body ?? {};
-
+    const expected = parseExpectedNomorSk(req.body?.expectedNomorSurat);
+    if (expected.error) {
+      return res.status(400).json({ ok: false, message: expected.error });
+    }
     if (action !== "VERIFY" && action !== "NEED_REVISION") {
       return res.status(400).json({
         ok: false,
-        message: "action harus 'VERIFY' atau 'NEED_REVISION'",
+        message: "Aksi harus 'VERIFY' atau 'NEED_REVISION'",
       });
     }
     if (
@@ -850,9 +1003,65 @@ exports.reviewSkPenelitian = async (req, res, next) => {
     ) {
       return res
         .status(400)
-        .json({ ok: false, message: "catatanSekretariat wajib diisi" });
+        .json({ ok: false, message: "Catatan Sekretariat wajib diisi" });
+    }
+    const catatan = catatanSekretariat ? String(catatanSekretariat).trim() : null;
+    if (catatan && catatan.length > 5000) {
+      return res
+        .status(400)
+        .json({ ok: false, message: "Catatan maksimal 5000 karakter" });
     }
 
+    // VERIFY renders every document (each launches its own Chromium) with the pool, before any
+    // lock is taken. The number printed on the SK is the previewed one; the transaction takes the
+    // real number under the program_studi lock and refuses if it differs, or if anything printed
+    // changed, so the SK is never stored with a number other than the one it shows.
+    let prepared = null;
+    if (action === "VERIFY") {
+      const [[skNow]] = await db.query(
+        `SELECT id, status FROM pengajuan_sk_penelitian WHERE outline_id = ? LIMIT 1`,
+        [outlineId],
+      );
+      if (!skNow) {
+        return res
+          .status(404)
+          .json({ ok: false, message: "SK Penulisan tidak ditemukan" });
+      }
+      if (skNow.status !== "SUBMITTED") {
+        return res.status(409).json({
+          ok: false,
+          message: "SK Penulisan harus berstatus menunggu verifikasi untuk difinalisasi",
+        });
+      }
+      const unverifiedNow = await findUnverifiedRequiredFiles(db, skNow.id);
+      if (unverifiedNow.length > 0) {
+        return res.status(400).json({
+          ok: false,
+          message: `File berikut belum diverifikasi: ${unverifiedNow.join(", ")}`,
+        });
+      }
+
+      const jenisSk = await jenisSkForOutline(db, outlineId);
+      const now = new Date();
+      const inputs = await loadSkInputs(db, outlineId, jenisSk);
+      const nomorSurat = await previewNomorSk(db, {
+        programStudiId: inputs.kartu.program_studi_id,
+        jenisSk,
+        fakultasKode: inputs.ps.f_kode,
+        prodiKode: inputs.ps.ps_kode,
+        date: now,
+      });
+      assertExpectedNomorSk(expected.value, nomorSurat);
+      prepared = {
+        jenisSk,
+        now,
+        nomorSurat,
+        fingerprint: skInputsFingerprint(inputs, jenisSk),
+        files: await renderSkDocuments(inputs, { jenisSk, now, nomorSurat }),
+      };
+    }
+
+    conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
@@ -917,7 +1126,7 @@ exports.reviewSkPenelitian = async (req, res, next) => {
              catatan_sekretariat = ?,
              updated_at = CURRENT_TIMESTAMP
          WHERE id = ?`,
-        [String(catatanSekretariat).trim(), sk.id],
+        [catatan, sk.id],
       );
       if (studentUserIdForSk) {
         const skName = await getSkPenulisanNameForOutline(conn, outlineId);
@@ -949,42 +1158,55 @@ exports.reviewSkPenelitian = async (req, res, next) => {
       });
     }
 
-    // A BD student still in Seminar Bisnis Digital (per the SIMIKO KRS sync) gets the Seminar SK,
-    // and the skripsi record follows the Seminar flow until the SK Skripsi is issued.
-    const [[tahapRow]] = await conn.query(
-      `SELECT m.tahap_tugas_akhir
-       FROM outline o
-       JOIN mahasiswa m ON m.npm = o.npm
-       WHERE o.id = ? LIMIT 1`,
-      [outlineId],
-    );
-    const jenisSk =
-      tahapRow?.tahap_tugas_akhir === JENIS.SEMINAR_BISNIS_DIGITAL
-        ? JENIS.SEMINAR_BISNIS_DIGITAL
-        : JENIS.SKRIPSI;
+    const { jenisSk, now } = prepared;
+    const currentJenisSk = await jenisSkForOutline(conn, outlineId);
+    const inputs = await loadSkInputs(conn, outlineId, currentJenisSk);
+    if (
+      currentJenisSk !== jenisSk ||
+      skInputsFingerprint(inputs, currentJenisSk) !== prepared.fingerprint
+    ) {
+      await conn.rollback();
+      txStarted = false;
+      return res.status(409).json({
+        ok: false,
+        message: "Data SK berubah saat sedang diproses. Silakan muat ulang dan coba lagi.",
+      });
+    }
 
-    const now = new Date();
+    const nomorSurat = await nextNomorSk(conn, {
+      programStudiId: inputs.kartu.program_studi_id,
+      jenisSk,
+      fakultasKode: inputs.ps.f_kode,
+      prodiKode: inputs.ps.ps_kode,
+      date: now,
+    });
+    if (nomorSurat !== prepared.nomorSurat) {
+      throw Object.assign(
+        new Error(
+          `Nomor SK berubah dari ${prepared.nomorSurat} menjadi ${nomorSurat} karena ada SK lain yang diterbitkan lebih dulu. Periksa nomor baru, lalu verifikasi lagi.`,
+        ),
+        { statusCode: 409 },
+      );
+    }
+    assertExpectedNomorSk(expected.value, nomorSurat);
+
     await conn.query(
       `UPDATE pengajuan_sk_penelitian
        SET status = 'COMPLETED',
            jenis_sk = ?,
+           nomor_surat = ?,
            catatan_sekretariat = ?,
            verified_by_user_id = ?,
            verified_at = ?,
            completed_at = ?,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = ?`,
-      [
-        jenisSk,
-        catatanSekretariat ? String(catatanSekretariat).trim() : null,
-        req.user.id,
-        now,
-        now,
-        sk.id,
-      ],
+      [jenisSk, nomorSurat, catatan, req.user.id, now, now, sk.id],
     );
 
-    await generateSkDocuments(conn, sk, outlineId, jenisSk, now);
+    for (const file of prepared.files) {
+      await insertGeneratedFile(conn, sk.id, file.fileType, file.fileName, file.buffer);
+    }
 
     const [[skripsiSource]] = await conn.query(
       `SELECT o.npm, o.judul AS judul, o.program_studi_id,
@@ -1035,16 +1257,16 @@ exports.reviewSkPenelitian = async (req, res, next) => {
     });
   } catch (err) {
     try {
-      if (txStarted) await conn.rollback();
+      if (conn && txStarted) await conn.rollback();
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    if (conn) conn.release();
   }
 };
 
 exports.resubmitSkPenelitian = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (req.user.userType !== "STUDENT") {
@@ -1056,7 +1278,7 @@ exports.resubmitSkPenelitian = async (req, res, next) => {
 
     const outlineId = parseOutlineId(req);
     if (!outlineId) {
-      return res.status(400).json({ ok: false, message: "Invalid outlineId" });
+      return res.status(400).json({ ok: false, message: "ID outline tidak valid" });
     }
 
     const { files } = req.body ?? {};
@@ -1077,25 +1299,16 @@ exports.resubmitSkPenelitian = async (req, res, next) => {
           message: `fileType tidak valid: ${f.fileType}. Harus salah satu dari: ${REVIEWABLE_FILE_TYPES.join(", ")}`,
         });
       }
-      if (!f?.content || !String(f.content).trim()) {
+      if (typeof f.content !== "string" || !f.content.trim()) {
         return res.status(400).json({
           ok: false,
-          message: `content wajib diisi untuk ${f.fileType}`,
+          message: `Isi file wajib diisi untuk ${f.fileType}`,
         });
       }
-      if (!f?.name || !String(f.name).trim()) {
+      if (typeof f.name !== "string" || !f.name.trim()) {
         return res
           .status(400)
-          .json({ ok: false, message: `name wajib diisi untuk ${f.fileType}` });
-      }
-      const uploadError = validateUpload(
-        f.content,
-        String(f.name).trim(),
-        UPLOAD_RULES.TRANSKRIP,
-        "File transkrip nilai",
-      );
-      if (uploadError) {
-        return res.status(400).json({ ok: false, message: uploadError });
+          .json({ ok: false, message: `Nama file wajib diisi untuk ${f.fileType}` });
       }
     }
     const fileTypes = files.map((f) => f.fileType);
@@ -1112,6 +1325,24 @@ exports.resubmitSkPenelitian = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
+    // A Seminar Bisnis Digital student's transkrip is the Data Perkembangan Akademik, which the
+    // disposisi step accepts as PDF/JPG/PNG only.
+    const seminar = await isSeminarStudent(db, npm);
+    for (const f of files) {
+      const uploadError = validateUpload(
+        f.content,
+        f.name.trim(),
+        seminar ? UPLOAD_RULES.SCAN : UPLOAD_RULES.TRANSKRIP,
+        seminar ? "Data Perkembangan Akademik" : "File transkrip nilai",
+      );
+      if (uploadError) {
+        return res.status(400).json({ ok: false, message: uploadError });
+      }
+    }
+
+    await assertNotEnded(db, { outlineId });
+
+    conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
@@ -1159,7 +1390,7 @@ exports.resubmitSkPenelitian = async (req, res, next) => {
         txStarted = false;
         return res.status(400).json({
           ok: false,
-          message: `File ${f.fileType} tidak berstatus NEED_REUPLOAD`,
+          message: `File ${f.fileType} tidak sedang diminta unggah ulang`,
         });
       }
     }
@@ -1199,11 +1430,11 @@ exports.resubmitSkPenelitian = async (req, res, next) => {
     return res.json({ ok: true, message: "File berhasil diajukan ulang" });
   } catch (err) {
     try {
-      if (txStarted) await conn.rollback();
+      if (conn && txStarted) await conn.rollback();
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    if (conn) conn.release();
   }
 };
 
@@ -1211,7 +1442,7 @@ exports.getSkFile = async (req, res, next) => {
   try {
     const outlineId = parseOutlineId(req);
     if (!outlineId) {
-      return res.status(400).json({ ok: false, message: "Invalid outlineId" });
+      return res.status(400).json({ ok: false, message: "ID outline tidak valid" });
     }
 
     const fileType = req.params.fileType;
@@ -1229,7 +1460,7 @@ exports.getSkFile = async (req, res, next) => {
         .json({ ok: false, message: "SK Penulisan tidak ditemukan" });
     }
     if (!access.allowed) {
-      return res.status(403).json({ ok: false, message: "Forbidden" });
+      return res.status(403).json({ ok: false, message: "Anda tidak memiliki akses" });
     }
 
     const [fileRows] = await db.query(
@@ -1302,7 +1533,7 @@ exports.listSkForSekretariat = async (req, res, next) => {
     if (!req.user.hasRole("SEKRETARIAT")) {
       return res.status(403).json({
         ok: false,
-        message: "Only sekretariat can access this endpoint",
+        message: "Hanya Sekretariat yang dapat mengakses fitur ini",
       });
     }
 
@@ -1328,7 +1559,7 @@ exports.listSkForKaprodi = async (req, res, next) => {
     if (!req.user.hasRole("KAPRODI")) {
       return res.status(403).json({
         ok: false,
-        message: "Only kaprodi can access this endpoint",
+        message: "Hanya Kaprodi yang dapat mengakses fitur ini",
       });
     }
 
@@ -1341,7 +1572,7 @@ exports.listSkForKaprodi = async (req, res, next) => {
     if (programStudiIds.length === 0) {
       return res
         .status(403)
-        .json({ ok: false, message: "You are not assigned as Kaprodi" });
+        .json({ ok: false, message: "Anda tidak terdaftar sebagai Kaprodi" });
     }
 
     const statusParam = req.query?.status;
@@ -1369,7 +1600,7 @@ exports.listSkForDekan = async (req, res, next) => {
     if (!req.user.hasRole("DEKAN")) {
       return res
         .status(403)
-        .json({ ok: false, message: "Only dekan can access this endpoint" });
+        .json({ ok: false, message: "Hanya Dekan yang dapat mengakses fitur ini" });
     }
 
     const fakultasIds = await getDekanFakultasIds(req.user.id);

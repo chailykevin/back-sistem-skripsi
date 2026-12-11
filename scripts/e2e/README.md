@@ -31,3 +31,35 @@ The test picks outlines by id from the 2026-12-09 dev data (A=220, B=38, C=37, D
 7. Student in Konsultasi Skripsi (B): end with skripsi_id recorded, then konsultasi skripsi submit/init, pengajuan sidang init and pengajuan sidang Kaprodi init all 409 with the ended message.
 
 Not covered: revisi/lanjutan/ujian ulang guards, BD after a passed Seminar (MAHASISWA_AKTIF), the Sekretariat/lecturer/report lists' `diakhiri_*` columns.
+
+# E2E: outline -> SK Penulisan
+
+`outline-sk.e2e.js` runs two fresh students through outline, disposisi, konsultasi outline and SK Penulisan (up to VERIFY and the generated documents), plus failure and concurrency cases. It **writes** to the dev DB (app schema only; it never touches `widya_miko`), so back up first and restore after.
+
+```bash
+# 1. backup (suffix -2, -3 if the schema exists)
+node scripts/e2e/snapshot.js backup sistem-skripsi-wd-local-bak-YYYYMMDD-outline-sk
+# 2. run (starts the backend on port 3101 with SMTP at a dead port; never touches 3001)
+node scripts/e2e/outline-sk.e2e.js
+# 3. restore and check
+node scripts/e2e/snapshot.js restore sistem-skripsi-wd-local-bak-YYYYMMDD-outline-sk
+node scripts/e2e/snapshot.js verify  sistem-skripsi-wd-local-bak-YYYYMMDD-outline-sk
+```
+
+Exit code 1 on any failure. Restore between runs: the script aborts if `E2E0001`/`E2E0002` already have outlines. Takes about 3 minutes (every document render launches Chromium).
+
+## Fixtures
+
+Created by the script (SQL, app schema): mahasiswa `E2E0001` (INF, `SKRIPSI`, "A") and `E2E0002` (BD, `SEMINAR_BISNIS_DIGITAL`, "B"), each with an active `users` row, STUDENT role and a generated signature PNG. Picked from the dev data: two dosen eligible (`dosen_bimbing_prodi`) for both prodi with an active PEMBIMBING account and a valid SIMIKO `dsnTtd`; the Kaprodi of prodi 7 and 9 and the first active `SEKRETARIAT` user (the Kaprodi/Dekan signatures must resolve through `getStaffSignature`). Tokens are signed with `JWT_SECRET`. The SK window is `outline_submission_period` id 8, moved open/closed with SQL (original values put back at the end; restore also covers it). Temporary tweaks undone by the script: student signature cleared, student `is_active = 0`, a `sk_nomor_awal` row to make the number preview stale.
+
+## Covers
+
+1. Outline: create, non-string file 400, double create 409, 5001-char note 400, NEED_REVISION -> resubmit (new version) -> ACCEPTED, re-review 409.
+2. Disposisi: A (pembimbing + transkrip + surat pengantar) and B (Form Pengajuan Topik Seminar: no pembimbing, transkrip png + KTM); 300-char alamat 400; Seminar with pembimbing / without KTM 400; NEED_REVISION, resubmit without the required re-upload 400 then 200; missing student signature at approval 400 with nothing written; APPROVED produces a PDF formulir, outline pembimbing, kartu and PEMBIMBING_2 stage; double review 409 "sudah direview"; 2 parallel approvals give one 200, one 409, one formulir.
+3. Konsultasi outline: submit, submit while SUBMITTED 409, P2 NEED_REVISION -> resubmit -> CONTINUE, P1 submit -> ACCEPTED, kartu PDF + `is_completed`. A with the SK window open: SK auto-created SUBMITTED with 5 files. B with the window closed: no SK, `SK_PENELITIAN_WAITING_PERIOD`, init 409 while closed, reopen, init 201, init again 409, submit 200.
+4. SK review: `nomor_surat_perkiraan` (Sekretariat only), file NEED_REUPLOAD -> verify NEED_REVISION -> student resubmit (B `.xlsx` 400, png 200; A pdf 200) -> file VERIFIED.
+5. VERIFY failures with no partial write: wrong `expectedNomorSurat` 409, non-string 400, inactive student 409, stale preview (A: `sk_nomor_awal` row inserted) 409. Success: COMPLETED, number equals the preview, `jenis_sk`, `Skep-Skripsi` / `Skep-BD701`, SK + Surat Penyelesaian PDFs (A also Surat Keterangan + Surat Pengantar), skripsi IN_PROGRESS with the right `jalur`, second VERIFY 409.
+6. Concurrency: 12 parallel requests (6 SK submit on a COMPLETED SK, 6 konsultasi submit on a finished kartu) all 409 and under 20 s.
+7. Whole-run checks: no 500 (stderr of any 500 is printed), 500 body is the generic message, no English-looking message.
+
+Not covered: the text printed on the generated PDFs (no PDF text library installed), the preview race that happens *during* rendering (only the stale-before-VERIFY case can be simulated without hooks), missing Kaprodi/Dekan/pembimbing signatures in SIMIKO (all present in the dev copy), `GET` list endpoints.

@@ -7,7 +7,7 @@ function deriveLegacyUserType(roles = []) {
   return roles[0] ?? null;
 }
 
-const unauthorized = (res, message = "Unauthorized") =>
+const unauthorized = (res, message = "Sesi Anda telah berakhir. Silakan login kembali.") =>
   res.status(401).json({ ok: false, message });
 
 module.exports = async (req, res, next) => {
