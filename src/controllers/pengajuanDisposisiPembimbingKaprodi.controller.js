@@ -856,7 +856,6 @@ exports.review = async (req, res, next) => {
         : "Review tersimpan",
     });
   } catch (err) {
-    console.error("[review] ERROR:", err.message, err.stack);
     try {
       if (conn && txStarted) {
         await conn.rollback();

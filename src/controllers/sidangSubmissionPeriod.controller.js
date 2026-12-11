@@ -117,12 +117,6 @@ exports.list = async (req, res, next) => {
     );
     return res.json({ ok: true, data: rows.map(formatRow) });
   } catch (err) {
-    if (err?.code === "ER_NO_SUCH_TABLE") {
-      return res.status(500).json({
-        ok: false,
-        message: "sidang_submission_period table does not exist. Run SQL migration first.",
-      });
-    }
     return next(err);
   }
 };
