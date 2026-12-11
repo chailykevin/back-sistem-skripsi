@@ -1,7 +1,6 @@
 const db = require("../db");
 const { insertNotification } = require("../utils/notify");
 const { getKaprodiUserIds } = require("../utils/identity");
-const mahasiswaService = require("./mahasiswa.service");
 const { notEnded, notEndedSkripsi } = require("./akhiriSkripsi.service");
 
 async function notifyKaprodiOfOutline(conn, programStudiId, type, message) {
@@ -575,7 +574,11 @@ async function resubmitOutline(
       [outlineId, nextSub, fileVal, fileNameVal ?? null],
     );
 
-    const namaMahasiswa = await mahasiswaService.getMahasiswaNameByNpm(npm);
+    const [[mahasiswaRow]] = await conn.query(
+      `SELECT nama FROM mahasiswa WHERE npm = ? LIMIT 1`,
+      [npm],
+    );
+    const namaMahasiswa = mahasiswaRow?.nama ?? npm;
 
     await notifyKaprodiOfOutline(
       conn,
