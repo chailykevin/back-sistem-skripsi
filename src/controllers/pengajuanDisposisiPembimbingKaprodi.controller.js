@@ -1,4 +1,5 @@
-﻿const db = require("../db");
+﻿const crypto = require("crypto");
+const db = require("../db");
 const { insertNotification } = require("../utils/notify");
 const { parsePagination, listResponse } = require("../utils/pagination");
 const dosenBimbingProdiService = require("../services/dosenBimbingProdi.service");
@@ -40,7 +41,7 @@ function buildFormulirFileName(npm, namaMahasiswa, documentName) {
 }
 
 // Form Pengajuan Topik Seminar Bisnis Digital: no proposed pembimbing, five Kaprodi syarat.
-async function generateFormTopikSeminarDoc(rd, { catatan, kaprodiSignature }) {
+async function generateFormTopikSeminarDoc(rd, { catatan, kaprodiSignature, disposisiDate }) {
   const outputBuffer = await generateFormPengajuanTopikSeminarFTI({
     mahasiswa: {
       npm: rd.npm,
@@ -64,7 +65,7 @@ async function generateFormTopikSeminarDoc(rd, { catatan, kaprodiSignature }) {
       signatureBase64: rd.student_signature,
     },
     disposisi: {
-      tanggal: formatDateId(new Date()),
+      tanggal: formatDateId(disposisiDate),
       keputusan: "Judul Diterima",
       dosenPembimbingUtama: rd.pembimbing1_ditetapkan_nama ?? "",
       dosenPembimbingKedua: rd.pembimbing2_ditetapkan_nama ?? "",
@@ -143,14 +144,16 @@ async function upsertFileByType(
   );
 }
 
-// Generates the approved Formulir Pengajuan Disposisi Pembimbing (Keputusan: Diterima, with the
-// final pembimbing) and stores it; blocking on the student and Kaprodi signatures.
-async function generateAndStoreFormulir(conn, id, catatan) {
-  const [reviewDocRows] = await conn.query(
+// Everything the approved formulir prints, read with whatever queryable the caller has: the pool
+// before the transaction (render), the connection inside it (fingerprint re-check). The two
+// ditetapkan names come from the request's NIDNs, not from the row, which is only updated later.
+async function loadFormulirInputs(queryable, id, { pembimbing1Nidn, pembimbing2Nidn }) {
+  const [rows] = await queryable.query(
     `SELECT
-       pj.npm, pj.no_hp, pj.perlu_surat_pengantar, pj.nama_perusahaan,
+       pj.npm, pj.status, pj.no_hp, pj.perlu_surat_pengantar, pj.nama_perusahaan,
        pj.alamat_perusahaan,
        pj.submitted_at,
+       pj.pembimbing1_diajukan_nidn, pj.pembimbing2_diajukan_nidn,
        pj.syarat_transkrip, pj.syarat_ktm, pj.syarat_sks_min,
        pj.syarat_simulasi_bisnis, pj.syarat_nilai_d,
        m.nama AS nama_mahasiswa, m.sks AS mahasiswa_sks, m.tahap_tugas_akhir,
@@ -158,8 +161,6 @@ async function generateAndStoreFormulir(conn, id, catatan) {
        o.judul AS judul_skripsi,
        d1.nama AS pembimbing1_diajukan_nama,
        d2.nama AS pembimbing2_diajukan_nama,
-       d3.nama AS pembimbing1_ditetapkan_nama,
-       d4.nama AS pembimbing2_ditetapkan_nama,
        u_student.signature_image AS student_signature,
        staf.nama AS kaprodi_nama
      FROM pengajuan_disposisi_pembimbing pj
@@ -168,18 +169,76 @@ async function generateAndStoreFormulir(conn, id, catatan) {
      JOIN outline o ON o.id = pj.outline_id
      LEFT JOIN dosen d1 ON d1.nidn = pj.pembimbing1_diajukan_nidn
      LEFT JOIN dosen d2 ON d2.nidn = pj.pembimbing2_diajukan_nidn
-     LEFT JOIN dosen d3 ON d3.nidn = pj.pembimbing1_ditetapkan_nidn
-     LEFT JOIN dosen d4 ON d4.nidn = pj.pembimbing2_ditetapkan_nidn
      LEFT JOIN users u_student ON u_student.npm = pj.npm AND u_student.is_active = 1
      LEFT JOIN staf ON staf.usr_id = ps.kaprodi_staff_usr_id
      WHERE pj.id = ?
      LIMIT 1`,
     [id],
   );
-  const rd = reviewDocRows[0] ?? {};
-  const kaprodiSignature = await getStaffSignature(conn, rd.kaprodi_staff_usr_id);
+  const rd = rows[0];
+  if (!rd) {
+    throw Object.assign(new Error("Pengajuan tidak ditemukan"), { statusCode: 404 });
+  }
+  const [dosenRows] = await queryable.query(
+    `SELECT nidn, nama FROM dosen WHERE nidn IN (?, ?)`,
+    [pembimbing1Nidn, pembimbing2Nidn],
+  );
+  const namaByNidn = new Map(dosenRows.map((row) => [row.nidn, row.nama]));
+  rd.pembimbing1_ditetapkan_nama = namaByNidn.get(pembimbing1Nidn) ?? null;
+  rd.pembimbing2_ditetapkan_nama = namaByNidn.get(pembimbing2Nidn) ?? null;
+  const kaprodiSignature = await getStaffSignature(queryable, rd.kaprodi_staff_usr_id);
+  return { rd, kaprodiSignature };
+}
 
-  await assertMahasiswaActive(conn, rd.npm, rd.nama_mahasiswa);
+const digest = (value) =>
+  value == null ? null : crypto.createHash("sha1").update(String(value)).digest("hex");
+
+// What the transaction compares: any field the formulir prints, or either signature, changing
+// between the render and the lock means the stored PDF would show something that is no longer true.
+function formulirFingerprint({ rd, kaprodiSignature }) {
+  return JSON.stringify({
+    npm: rd.npm,
+    status: rd.status,
+    noHp: rd.no_hp,
+    perluSuratPengantar: rd.perlu_surat_pengantar,
+    namaPerusahaan: rd.nama_perusahaan,
+    alamatPerusahaan: rd.alamat_perusahaan,
+    submittedAt: rd.submitted_at,
+    pembimbing1Diajukan: [rd.pembimbing1_diajukan_nidn, rd.pembimbing1_diajukan_nama],
+    pembimbing2Diajukan: [rd.pembimbing2_diajukan_nidn, rd.pembimbing2_diajukan_nama],
+    pembimbing1Ditetapkan: rd.pembimbing1_ditetapkan_nama,
+    pembimbing2Ditetapkan: rd.pembimbing2_ditetapkan_nama,
+    syarat: [
+      rd.syarat_transkrip,
+      rd.syarat_ktm,
+      rd.syarat_sks_min,
+      rd.syarat_simulasi_bisnis,
+      rd.syarat_nilai_d,
+    ],
+    namaMahasiswa: rd.nama_mahasiswa,
+    sks: rd.mahasiswa_sks,
+    tahapTugasAkhir: rd.tahap_tugas_akhir,
+    programStudi: rd.program_studi_nama,
+    kaprodi: [rd.kaprodi_staff_usr_id, rd.kaprodi_nama],
+    judul: rd.judul_skripsi,
+    studentSignature: digest(rd.student_signature),
+    kaprodiSignature: digest(kaprodiSignature),
+  });
+}
+
+// Renders the approved Formulir Pengajuan Disposisi Pembimbing (Keputusan: Diterima, with the final
+// pembimbing) before the transaction, so Chromium never runs while rows are locked; blocking on the
+// student and Kaprodi signatures. `now` is the disposisi date, and the transaction writes the same
+// value to disposisi_at. The stored ticks (`syarat`) are the ones this review leaves behind.
+async function prepareFormulir(
+  queryable,
+  { id, now, pembimbing1Nidn, pembimbing2Nidn, syarat, catatan },
+) {
+  const inputs = await loadFormulirInputs(queryable, id, { pembimbing1Nidn, pembimbing2Nidn });
+  const { rd, kaprodiSignature } = inputs;
+  Object.assign(rd, syarat);
+
+  await assertMahasiswaActive(queryable, rd.npm, rd.nama_mahasiswa);
   assertSignatures([
     { role: "Mahasiswa", nama: rd.nama_mahasiswa, signatureImage: rd.student_signature },
     { role: "Kaprodi", nama: rd.kaprodi_nama, signatureImage: kaprodiSignature },
@@ -213,18 +272,21 @@ async function generateAndStoreFormulir(conn, id, catatan) {
     ],
   );
 
+  const fingerprint = formulirFingerprint(inputs);
+
   if (seminar) {
-    await upsertFileByType(
-      conn,
-      id,
-      "PENGAJUAN_DISPOSISI_PEMBIMBING",
-      await generateFormTopikSeminarDoc(rd, { catatan, kaprodiSignature }),
-      buildFormulirFileName(rd.npm, rd.nama_mahasiswa, "Form Pengajuan Topik Seminar"),
-    );
-    return;
+    return {
+      fileContent: await generateFormTopikSeminarDoc(rd, {
+        catatan,
+        kaprodiSignature,
+        disposisiDate: now,
+      }),
+      fileName: buildFormulirFileName(rd.npm, rd.nama_mahasiswa, "Form Pengajuan Topik Seminar"),
+      fingerprint,
+    };
   }
 
-  const formulirBase64 = await generateFormulirDoc({
+  const fileContent = await generateFormulirDoc({
     npm: rd.npm,
     namaMahasiswa: rd.nama_mahasiswa,
     programStudiNama: rd.program_studi_nama,
@@ -241,23 +303,20 @@ async function generateAndStoreFormulir(conn, id, catatan) {
     programStudiNamaUpper: rd.program_studi_nama
       ? String(rd.program_studi_nama).toUpperCase()
       : "",
-    disposisiDate: new Date(),
+    disposisiDate: now,
     keputusan: "Diterima",
     dosenPembimbing1: rd.pembimbing1_ditetapkan_nama ?? "",
     dosenPembimbing2: rd.pembimbing2_ditetapkan_nama ?? "",
-    catatan,
+    catatan: catatan || "-",
     syaratTranskrip: Boolean(rd.syarat_transkrip),
     namaKaprodi: rd.kaprodi_nama ?? "",
     kaprodiSignature,
   });
-
-  await upsertFileByType(
-    conn,
-    id,
-    "PENGAJUAN_DISPOSISI_PEMBIMBING",
-    formulirBase64,
-    buildFormulirFileName(rd.npm, rd.nama_mahasiswa, "Formulir Pengajuan Disposisi Pembimbing"),
-  );
+  return {
+    fileContent,
+    fileName: buildFormulirFileName(rd.npm, rd.nama_mahasiswa, "Formulir Pengajuan Disposisi Pembimbing"),
+    fingerprint,
+  };
 }
 
 // Program studi the caller heads as Kaprodi (staff account); empty for anyone else.
@@ -436,16 +495,22 @@ exports.review = async (req, res, next) => {
       });
     }
 
+    if (catatanKaprodi != null && String(catatanKaprodi).length > 5000) {
+      return res.status(400).json({
+        ok: false,
+        message: "Catatan Kaprodi maksimal 5000 karakter",
+      });
+    }
+
     // Pastikan pengajuan ini memang milik prodinya Kaprodi
     const [check] = await db.query(
       `
-      SELECT pj.id, pj.outline_id, pj.program_studi_id, pj.syarat_transkrip, pj.syarat_ktm, pj.syarat_sks_min,
+      SELECT pj.id, pj.status, pj.outline_id, pj.program_studi_id, pj.syarat_transkrip, pj.syarat_ktm, pj.syarat_sks_min,
              pj.syarat_simulasi_bisnis, pj.syarat_nilai_d, m.tahap_tugas_akhir
       FROM pengajuan_disposisi_pembimbing pj
       INNER JOIN mahasiswa m ON m.npm = pj.npm
       WHERE pj.id = ?
         AND m.program_studi_id IN (?)
-        AND pj.status = 'SUBMITTED'
       LIMIT 1
       `,
       [id, programStudiIds],
@@ -455,6 +520,12 @@ exports.review = async (req, res, next) => {
       return res.status(404).json({
         ok: false,
         message: "Pengajuan tidak ditemukan / bukan wewenang Anda",
+      });
+    }
+    if (check[0].status !== "SUBMITTED") {
+      return res.status(409).json({
+        ok: false,
+        message: "Pengajuan ini sudah direview",
       });
     }
 
@@ -491,6 +562,19 @@ exports.review = async (req, res, next) => {
       });
     }
 
+    const now = new Date();
+    const prepared =
+      status === "APPROVED"
+        ? await prepareFormulir(db, {
+            id,
+            now,
+            pembimbing1Nidn: pembimbing1Val,
+            pembimbing2Nidn: pembimbing2Val,
+            syarat: effectiveSyarat,
+            catatan: catatanKaprodi ?? null,
+          })
+        : null;
+
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
@@ -512,6 +596,22 @@ exports.review = async (req, res, next) => {
       });
     }
 
+    if (prepared) {
+      const inputs = await loadFormulirInputs(conn, id, {
+        pembimbing1Nidn: pembimbing1Val,
+        pembimbing2Nidn: pembimbing2Val,
+      });
+      Object.assign(inputs.rd, effectiveSyarat);
+      if (formulirFingerprint(inputs) !== prepared.fingerprint) {
+        await conn.rollback();
+        txStarted = false;
+        return res.status(409).json({
+          ok: false,
+          message: "Data pengajuan berubah saat sedang diproses. Silakan muat ulang dan coba lagi.",
+        });
+      }
+    }
+
     let consultationInitialized = false;
 
     await conn.query(
@@ -522,7 +622,7 @@ exports.review = async (req, res, next) => {
         pembimbing1_ditetapkan_nidn = ?,
         pembimbing2_ditetapkan_nidn = ?,
         catatan_kaprodi = ?,
-        disposisi_at = CURRENT_TIMESTAMP,
+        disposisi_at = ?,
         decided_by_user_id = ?
       WHERE id = ?
       `,
@@ -531,6 +631,7 @@ exports.review = async (req, res, next) => {
         pembimbing1Val || null,
         pembimbing2Val || null,
         catatanKaprodi ?? null,
+        now,
         req.user.id,
         id,
       ],
@@ -673,8 +774,14 @@ exports.review = async (req, res, next) => {
 
     // The formulir records a final decision (its Keputusan field is Diterima/Ditolak), so it's only
     // made on approval; Perlu Revisi just returns the note to the student.
-    if (status === "APPROVED") {
-      await generateAndStoreFormulir(conn, id, catatanKaprodi ?? null);
+    if (prepared) {
+      await upsertFileByType(
+        conn,
+        id,
+        "PENGAJUAN_DISPOSISI_PEMBIMBING",
+        prepared.fileContent,
+        prepared.fileName,
+      );
     }
 
     const [reviewedRows] = await conn.query(

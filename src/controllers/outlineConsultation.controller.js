@@ -372,7 +372,7 @@ async function prepareFinalAcceptance(
   const reviewsFingerprint = await kartuReviewsFingerprint(queryable, stage.kartu_id);
   const kartu = await getKartuForPdf(queryable, "k.id", stage.kartu_id);
   if (!kartu) {
-    throw Object.assign(new Error("Kartu not found"), { statusCode: 404 });
+    throw Object.assign(new Error("Kartu konsultasi tidak ditemukan"), { statusCode: 404 });
   }
   const dosenSignature = async (nidn) => {
     const [[row]] = await queryable.query(
@@ -592,7 +592,7 @@ function consultationAccessOf(row) {
 exports.listMine = async (req, res, next) => {
   try {
     if (req.user.userType !== "STUDENT") {
-      return res.status(403).json({ ok: false, message: "Only students" });
+      return res.status(403).json({ ok: false, message: "Hanya mahasiswa yang dapat mengakses fitur ini" });
     }
 
     const npm = await getStudentNpm(req.user.id);
@@ -658,12 +658,12 @@ exports.listMine = async (req, res, next) => {
 exports.getMyDetail = async (req, res, next) => {
   try {
     if (req.user.userType !== "STUDENT") {
-      return res.status(403).json({ ok: false, message: "Only students" });
+      return res.status(403).json({ ok: false, message: "Hanya mahasiswa yang dapat mengakses fitur ini" });
     }
 
     const outlineId = Number(req.params.outlineId);
     if (!Number.isFinite(outlineId) || outlineId <= 0) {
-      return res.status(400).json({ ok: false, message: "Invalid outlineId" });
+      return res.status(400).json({ ok: false, message: "ID outline tidak valid" });
     }
 
     const npm = await getStudentNpm(req.user.id);
@@ -677,10 +677,10 @@ exports.getMyDetail = async (req, res, next) => {
     if (!kartu) {
       return res
         .status(404)
-        .json({ ok: false, message: "Consultation not found" });
+        .json({ ok: false, message: "Konsultasi outline tidak ditemukan" });
     }
     if (!npm || npm !== kartu.npm) {
-      return res.status(403).json({ ok: false, message: "Forbidden" });
+      return res.status(403).json({ ok: false, message: "Anda tidak memiliki akses" });
     }
 
     const [stages] = await db.query(
@@ -759,16 +759,16 @@ exports.getMyDetail = async (req, res, next) => {
 };
 
 exports.submitMyOutline = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (req.user.userType !== "STUDENT") {
-      return res.status(403).json({ ok: false, message: "Only students" });
+      return res.status(403).json({ ok: false, message: "Hanya mahasiswa yang dapat mengakses fitur ini" });
     }
 
     const outlineId = Number(req.params.outlineId);
     if (!Number.isFinite(outlineId) || outlineId <= 0) {
-      return res.status(400).json({ ok: false, message: "Invalid outlineId" });
+      return res.status(400).json({ ok: false, message: "ID outline tidak valid" });
     }
 
     const { fileOutline, fileOutlineName } = req.body || {};
@@ -781,12 +781,12 @@ exports.submitMyOutline = async (req, res, next) => {
     if (!fileOutline) {
       return res
         .status(400)
-        .json({ ok: false, message: "fileOutline is required" });
+        .json({ ok: false, message: "File outline wajib diunggah" });
     }
     if (!fileOutlineName || !safeFileOutlineName) {
       return res
         .status(400)
-        .json({ ok: false, message: "fileOutlineName is required" });
+        .json({ ok: false, message: "Nama file outline wajib diisi" });
     }
     const uploadError = validateUpload(
       fileOutline,
@@ -808,6 +808,12 @@ exports.submitMyOutline = async (req, res, next) => {
           message: "Alasan perubahan judul wajib diisi",
         });
       }
+      if (alasanPerubahanJudul.length > 5000) {
+        return res.status(400).json({
+          ok: false,
+          message: "Alasan perubahan judul maksimal 5000 karakter",
+        });
+      }
     }
 
     const npm = await getStudentNpm(req.user.id);
@@ -819,6 +825,7 @@ exports.submitMyOutline = async (req, res, next) => {
 
     await assertNotEnded(db, { outlineId });
 
+    conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
@@ -839,14 +846,14 @@ exports.submitMyOutline = async (req, res, next) => {
       txStarted = false;
       return res
         .status(404)
-        .json({ ok: false, message: "Consultation not found" });
+        .json({ ok: false, message: "Konsultasi outline tidak ditemukan" });
     }
     if (Number(kartu.is_completed) === 1) {
       await conn.rollback();
       txStarted = false;
       return res
         .status(409)
-        .json({ ok: false, message: "Consultation is already completed" });
+        .json({ ok: false, message: "Konsultasi outline sudah selesai" });
     }
 
     const [stageRows] = await conn.query(
@@ -871,12 +878,12 @@ exports.submitMyOutline = async (req, res, next) => {
       if (!hasP2) {
         return res.status(409).json({
           ok: false,
-          message: "Stage PEMBIMBING_2 is not initialized",
+          message: "Tahap konsultasi Pembimbing 2 belum dibuat",
         });
       }
       return res.status(409).json({
         ok: false,
-        message: "Stage PEMBIMBING_1 is not initialized yet",
+        message: "Tahap konsultasi Pembimbing 1 belum dibuka",
       });
     }
     const activeStage = resolved.stageRow;
@@ -1013,7 +1020,7 @@ exports.submitMyOutline = async (req, res, next) => {
 
     return res.status(201).json({
       ok: true,
-      message: "Submission saved",
+      message: "File berhasil dikirim",
       data: {
         stageId: activeStage.id,
         stage: activeStage.stage,
@@ -1023,25 +1030,25 @@ exports.submitMyOutline = async (req, res, next) => {
     });
   } catch (err) {
     try {
-      if (txStarted) {
+      if (conn && txStarted) {
         await conn.rollback();
       }
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    if (conn) conn.release();
   }
 };
 
 exports.getMyReviewHistory = async (req, res, next) => {
   try {
     if (req.user.userType !== "STUDENT") {
-      return res.status(403).json({ ok: false, message: "Only students" });
+      return res.status(403).json({ ok: false, message: "Hanya mahasiswa yang dapat mengakses fitur ini" });
     }
 
     const outlineId = Number(req.params.outlineId);
     if (!Number.isFinite(outlineId) || outlineId <= 0) {
-      return res.status(400).json({ ok: false, message: "Invalid outlineId" });
+      return res.status(400).json({ ok: false, message: "ID outline tidak valid" });
     }
 
     const npm = await getStudentNpm(req.user.id);
@@ -1055,10 +1062,10 @@ exports.getMyReviewHistory = async (req, res, next) => {
     if (!kartu) {
       return res
         .status(404)
-        .json({ ok: false, message: "Consultation not found" });
+        .json({ ok: false, message: "Konsultasi outline tidak ditemukan" });
     }
     if (npm !== kartu.npm) {
-      return res.status(403).json({ ok: false, message: "Forbidden" });
+      return res.status(403).json({ ok: false, message: "Anda tidak memiliki akses" });
     }
 
     const [rows] = await db.query(
@@ -1091,12 +1098,12 @@ exports.getMyReviewHistory = async (req, res, next) => {
 exports.getMyKartu = async (req, res, next) => {
   try {
     if (req.user.userType !== "STUDENT") {
-      return res.status(403).json({ ok: false, message: "Only students" });
+      return res.status(403).json({ ok: false, message: "Hanya mahasiswa yang dapat mengakses fitur ini" });
     }
 
     const outlineId = Number(req.params.outlineId);
     if (!Number.isFinite(outlineId) || outlineId <= 0) {
-      return res.status(400).json({ ok: false, message: "Invalid outlineId" });
+      return res.status(400).json({ ok: false, message: "ID outline tidak valid" });
     }
 
     const npm = await getStudentNpm(req.user.id);
@@ -1110,10 +1117,10 @@ exports.getMyKartu = async (req, res, next) => {
     if (!kartu) {
       return res
         .status(404)
-        .json({ ok: false, message: "Consultation not found" });
+        .json({ ok: false, message: "Konsultasi outline tidak ditemukan" });
     }
     if (npm !== kartu.npm) {
-      return res.status(403).json({ ok: false, message: "Forbidden" });
+      return res.status(403).json({ ok: false, message: "Anda tidak memiliki akses" });
     }
 
     const logs = await getKartuLogs(db, kartu.id);
@@ -1131,7 +1138,7 @@ exports.getReviewFile = async (req, res, next) => {
   try {
     const reviewId = Number(req.params.reviewId);
     if (!Number.isFinite(reviewId) || reviewId <= 0) {
-      return res.status(400).json({ ok: false, message: "Invalid reviewId" });
+      return res.status(400).json({ ok: false, message: "ID review tidak valid" });
     }
 
     const [rows] = await db.query(
@@ -1151,11 +1158,11 @@ exports.getReviewFile = async (req, res, next) => {
     if (!file) {
       return res
         .status(404)
-        .json({ ok: false, message: "Review file not found" });
+        .json({ ok: false, message: "File review tidak ditemukan" });
     }
 
     if (!(await canAccessOutlineConsultation(req, consultationAccessOf(file)))) {
-      return res.status(403).json({ ok: false, message: "Forbidden" });
+      return res.status(403).json({ ok: false, message: "Anda tidak memiliki akses" });
     }
 
     return res.json({
@@ -1177,7 +1184,7 @@ exports.getSubmissionFile = async (req, res, next) => {
     if (!Number.isFinite(submissionId) || submissionId <= 0) {
       return res
         .status(400)
-        .json({ ok: false, message: "Invalid submissionId" });
+        .json({ ok: false, message: "ID pengajuan file tidak valid" });
     }
 
     const [rows] = await db.query(
@@ -1202,7 +1209,7 @@ exports.getSubmissionFile = async (req, res, next) => {
     if (
       !(await canAccessOutlineConsultation(req, consultationAccessOf(submission)))
     ) {
-      return res.status(403).json({ ok: false, message: "Forbidden" });
+      return res.status(403).json({ ok: false, message: "Anda tidak memiliki akses" });
     }
 
     return res.json({
@@ -1222,7 +1229,7 @@ exports.getMyFinalKartuFile = async (req, res, next) => {
   try {
     const outlineId = Number(req.params.outlineId);
     if (!Number.isFinite(outlineId) || outlineId <= 0) {
-      return res.status(400).json({ ok: false, message: "Invalid outlineId" });
+      return res.status(400).json({ ok: false, message: "ID outline tidak valid" });
     }
 
     const [kartuRows] = await db.query(
@@ -1238,17 +1245,17 @@ exports.getMyFinalKartuFile = async (req, res, next) => {
     if (!kartu) {
       return res
         .status(404)
-        .json({ ok: false, message: "Consultation not found" });
+        .json({ ok: false, message: "Konsultasi outline tidak ditemukan" });
     }
 
     if (!(await canAccessOutlineConsultation(req, consultationAccessOf(kartu)))) {
-      return res.status(403).json({ ok: false, message: "Forbidden" });
+      return res.status(403).json({ ok: false, message: "Anda tidak memiliki akses" });
     }
 
     if (!kartu.file_content) {
       return res
         .status(404)
-        .json({ ok: false, message: "Final artifact not found" });
+        .json({ ok: false, message: "Kartu konsultasi final belum tersedia" });
     }
 
     const fileBuffer = Buffer.from(kartu.file_content, "base64");
@@ -1268,15 +1275,15 @@ exports.previewKartuPdf = async (req, res, next) => {
   try {
     const outlineId = Number(req.params.outlineId);
     if (!Number.isFinite(outlineId) || outlineId <= 0) {
-      return res.status(400).json({ ok: false, message: "Invalid outlineId" });
+      return res.status(400).json({ ok: false, message: "ID outline tidak valid" });
     }
 
     const kartu = await getKartuForPdf(db, "k.outline_id", outlineId);
     if (!kartu) {
-      return res.status(404).json({ ok: false, message: "Kartu not found" });
+      return res.status(404).json({ ok: false, message: "Kartu konsultasi tidak ditemukan" });
     }
     if (!(await canAccessOutlineConsultation(req, consultationAccessOf(kartu)))) {
-      return res.status(403).json({ ok: false, message: "Forbidden" });
+      return res.status(403).json({ ok: false, message: "Anda tidak memiliki akses" });
     }
 
     assertKartuFields(kartu);
@@ -1299,7 +1306,7 @@ exports.previewKartuPdf = async (req, res, next) => {
 exports.listAssignedToLecturer = async (req, res, next) => {
   try {
     if (req.user.userType !== "LECTURER") {
-      return res.status(403).json({ ok: false, message: "Only lecturers" });
+      return res.status(403).json({ ok: false, message: "Hanya dosen yang dapat mengakses fitur ini" });
     }
 
     const nidn = await getLecturerNidn(req.user.id);
@@ -1353,7 +1360,7 @@ exports.listAssignedToLecturer = async (req, res, next) => {
 exports.listMySupervisedConsultations = async (req, res, next) => {
   try {
     if (req.user.userType !== "LECTURER") {
-      return res.status(403).json({ ok: false, message: "Only lecturers" });
+      return res.status(403).json({ ok: false, message: "Hanya dosen yang dapat mengakses fitur ini" });
     }
 
     const nidn = await getLecturerNidn(req.user.id);
@@ -1469,7 +1476,7 @@ exports.listForKaprodi = async (req, res, next) => {
     if (!hasRole(req, "KAPRODI")) {
       return res
         .status(403)
-        .json({ ok: false, message: "Only kaprodi can access this endpoint" });
+        .json({ ok: false, message: "Hanya Kaprodi yang dapat mengakses fitur ini" });
     }
 
     const staffUsrId = await getStaffUsrId(req.user.id);
@@ -1481,7 +1488,7 @@ exports.listForKaprodi = async (req, res, next) => {
     if (programStudiIds.length === 0) {
       return res
         .status(403)
-        .json({ ok: false, message: "You are not assigned as Kaprodi" });
+        .json({ ok: false, message: "Anda tidak terdaftar sebagai Kaprodi" });
     }
 
     const { stage, status, q, tahunAkademik, periodeAkademik } =
@@ -1609,12 +1616,12 @@ exports.getDetailForKaprodi = async (req, res, next) => {
     if (!hasRole(req, "KAPRODI")) {
       return res
         .status(403)
-        .json({ ok: false, message: "Only kaprodi can access this endpoint" });
+        .json({ ok: false, message: "Hanya Kaprodi yang dapat mengakses fitur ini" });
     }
 
     const outlineId = Number(req.params.outlineId);
     if (!Number.isFinite(outlineId) || outlineId <= 0) {
-      return res.status(400).json({ ok: false, message: "Invalid outlineId" });
+      return res.status(400).json({ ok: false, message: "ID outline tidak valid" });
     }
 
     const staffUsrId = await getStaffUsrId(req.user.id);
@@ -1626,7 +1633,7 @@ exports.getDetailForKaprodi = async (req, res, next) => {
     if (programStudiIds.length === 0) {
       return res
         .status(403)
-        .json({ ok: false, message: "You are not assigned as Kaprodi" });
+        .json({ ok: false, message: "Anda tidak terdaftar sebagai Kaprodi" });
     }
 
     const [kartuRows] = await db.query(
@@ -1641,7 +1648,7 @@ exports.getDetailForKaprodi = async (req, res, next) => {
     if (!kartu) {
       return res
         .status(404)
-        .json({ ok: false, message: "Consultation not found" });
+        .json({ ok: false, message: "Konsultasi outline tidak ditemukan" });
     }
 
     const [stages] = await db.query(
@@ -1730,12 +1737,12 @@ exports.getDetailForKaprodi = async (req, res, next) => {
 exports.getLecturerStageDetail = async (req, res, next) => {
   try {
     if (req.user.userType !== "LECTURER") {
-      return res.status(403).json({ ok: false, message: "Only lecturers" });
+      return res.status(403).json({ ok: false, message: "Hanya dosen yang dapat mengakses fitur ini" });
     }
 
     const stageId = Number(req.params.stageId);
     if (!Number.isFinite(stageId) || stageId <= 0) {
-      return res.status(400).json({ ok: false, message: "Invalid stageId" });
+      return res.status(400).json({ ok: false, message: "ID tahap tidak valid" });
     }
 
     const nidn = await getLecturerNidn(req.user.id);
@@ -1779,7 +1786,7 @@ exports.getLecturerStageDetail = async (req, res, next) => {
     );
     const row = stageRows[0] ?? null;
     if (!row) {
-      return res.status(404).json({ ok: false, message: "Stage not found" });
+      return res.status(404).json({ ok: false, message: "Tahap konsultasi tidak ditemukan" });
     }
 
     const [submissionRows] = await db.query(
@@ -1877,12 +1884,12 @@ exports.reviewStageByLecturer = async (req, res, next) => {
   let txStarted = false;
   try {
     if (req.user.userType !== "LECTURER") {
-      return res.status(403).json({ ok: false, message: "Only lecturers" });
+      return res.status(403).json({ ok: false, message: "Hanya dosen yang dapat mengakses fitur ini" });
     }
 
     const stageId = Number(req.params.stageId);
     if (!Number.isFinite(stageId) || stageId <= 0) {
-      return res.status(400).json({ ok: false, message: "Invalid stageId" });
+      return res.status(400).json({ ok: false, message: "ID tahap tidak valid" });
     }
 
     const {
@@ -1899,7 +1906,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     if (hasTitleDecision && !["APPROVE", "REJECT"].includes(titleDecision)) {
       return res.status(400).json({
         ok: false,
-        message: "titleDecision must be APPROVE or REJECT",
+        message: "Keputusan usulan judul harus Setujui atau Tolak",
       });
     }
     const safeTitleCatatan = String(titleCatatan ?? "").trim() || null;
@@ -1913,7 +1920,17 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     if (!decisionStatus || !String(catatanKartu || "").trim()) {
       return res.status(400).json({
         ok: false,
-        message: "decisionStatus and catatanKartu are required",
+        message: "Keputusan dan catatan kartu wajib diisi",
+      });
+    }
+    if (
+      String(catatanKartu).length > 5000 ||
+      safeTitleCatatan?.length > 5000 ||
+      safeTitleAlasanPenolakan.length > 5000
+    ) {
+      return res.status(400).json({
+        ok: false,
+        message: "Catatan maksimal 5000 karakter",
       });
     }
 
@@ -1925,7 +1942,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     if (hasReviewFile && !safeReviewFileName) {
       return res.status(400).json({
         ok: false,
-        message: "reviewFileName is required when reviewFile is provided",
+        message: "Nama file review wajib diisi jika file review dilampirkan",
       });
     }
     if (hasReviewFile) {
@@ -1958,7 +1975,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
       [stageId, nidn],
     );
     if (!preStage) {
-      return res.status(404).json({ ok: false, message: "Stage not found" });
+      return res.status(404).json({ ok: false, message: "Tahap konsultasi tidak ditemukan" });
     }
     await assertNotEnded(db, { outlineId: preStage.outline_id });
 
@@ -1977,7 +1994,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
         return res.status(400).json({
           ok: false,
           message:
-            "No saved signature found. Please upload your signature first.",
+            "Tanda tangan Anda belum tersimpan. Silakan unggah tanda tangan terlebih dahulu.",
         });
       }
     }
@@ -2020,14 +2037,14 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     if (!stage) {
       await conn.rollback();
       txStarted = false;
-      return res.status(404).json({ ok: false, message: "Stage not found" });
+      return res.status(404).json({ ok: false, message: "Tahap konsultasi tidak ditemukan" });
     }
     if (!canReviewStageStatus(stage.current_status)) {
       await conn.rollback();
       txStarted = false;
       return res.status(409).json({
         ok: false,
-        message: `Stage is not reviewable in status ${stage.current_status}`,
+        message: "Tahap ini sedang tidak menunggu review dosen pembimbing",
       });
     }
 
@@ -2039,7 +2056,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
       txStarted = false;
       return res.status(400).json({
         ok: false,
-        message: `Decision ${decisionStatus} is not allowed for ${stage.stage}`,
+        message: `Keputusan ${getDecisionLabel(decisionStatus)} tidak diperbolehkan untuk ${getStageLabel(stage.stage)}`,
       });
     }
 
@@ -2058,7 +2075,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
       txStarted = false;
       return res
         .status(409)
-        .json({ ok: false, message: "No submission to review" });
+        .json({ ok: false, message: "Belum ada file yang perlu direview" });
     }
 
     const [existingReviewRows] = await conn.query(
@@ -2073,7 +2090,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
       txStarted = false;
       return res
         .status(409)
-        .json({ ok: false, message: "Submission already reviewed" });
+        .json({ ok: false, message: "File ini sudah direview" });
     }
 
     // A pending title proposal waiting on this stage must be decided in the
@@ -2263,7 +2280,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
           txStarted = false;
           return res
             .status(409)
-            .json({ ok: false, message: "Pembimbing 1 is not assigned" });
+            .json({ ok: false, message: "Pembimbing 1 belum ditetapkan" });
         }
         await conn.query(
           `INSERT INTO konsultasi_outline_stage (
@@ -2435,8 +2452,8 @@ exports.reviewStageByLecturer = async (req, res, next) => {
       ok: true,
       message:
         stage.stage === "PEMBIMBING_1" && decisionStatus === "ACCEPTED"
-          ? "Review saved and final kartu generated"
-          : "Review saved",
+          ? "Review tersimpan dan kartu konsultasi dibuat"
+          : "Review tersimpan",
       data: {
         stageId,
         submissionNo: latestSubmission.submission_no,
