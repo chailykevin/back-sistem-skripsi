@@ -10,9 +10,13 @@ const cssPath = path.join(__dirname, "../templates/surat-pengantar-penelitian-ft
 /**
  * Loads everything the surat pengantar needs for one pengajuan_disposisi_pembimbing row.
  * Judul prefers the latest skripsi row created from the same outline, falling back to outline.judul.
- * Returns null when the pengajuan does not exist.
+ * Returns null when the pengajuan does not exist. withSignature: false skips the Kaprodi signature.
  */
-async function getSuratPengantarPenelitianData(conn, pengajuanDisposisiPembimbingId) {
+async function getSuratPengantarPenelitianData(
+  conn,
+  pengajuanDisposisiPembimbingId,
+  { withSignature = true } = {},
+) {
   const [[row]] = await conn.query(
     `SELECT pj.npm, pj.nomor_sk_surat_pengantar, pj.nama_perusahaan,
             pj.alamat_perusahaan, pj.submitted_at,
@@ -37,7 +41,7 @@ async function getSuratPengantarPenelitianData(conn, pengajuanDisposisiPembimbin
     [pengajuanDisposisiPembimbingId],
   );
   if (!row) return null;
-  row.kaprodi_sig = await getStaffSignature(conn, row.kaprodi_staff_usr_id);
+  row.kaprodi_sig = withSignature ? await getStaffSignature(conn, row.kaprodi_staff_usr_id) : null;
 
   return {
     nomorSurat: row.nomor_sk_surat_pengantar ?? "",

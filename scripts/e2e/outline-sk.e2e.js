@@ -8,7 +8,10 @@ const ROOT = path.resolve(__dirname, "../..");
 require(ROOT + "/node_modules/dotenv").config({ path: ROOT + "/.env", quiet: true });
 const mysql = require(ROOT + "/node_modules/mysql2/promise");
 const jwt = require(ROOT + "/node_modules/jsonwebtoken");
-const { hasSignature } = require(ROOT + "/src/utils/signature");
+const { hasSignature, signatureExistsSql, signatureReader } = require(ROOT + "/src/utils/signature");
+const { collectDocumentProblems, earlyWarnings } = require(ROOT + "/src/utils/documentChecks");
+const { formulirEarlyWarnings, loadFormulirInputs } = require(ROOT + "/src/services/disposisiFormulir.service");
+const { loadHalamanChecks } = require(ROOT + "/src/services/skPenulisan.service");
 
 const PORT = Number(process.env.E2E_PORT ?? 3101);
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -287,6 +290,226 @@ async function run() {
   check("fixture: pembimbing tokens carry LECTURER", (jwt.decode(t1).roles || []).includes("LECTURER") && (jwt.decode(t2).roles || []).includes("LECTURER"));
   check("fixture: students have a saved signature", hasSignature((await one(`SELECT signature_image s FROM users WHERE id = ?`, [A.uid])).s));
 
+  // ---------- early warnings ----------
+  // A staff account SIMIKO doesn't know, so it has no signature (widya_miko itself is never written).
+  const NO_SIG_STAFF = "e2e-tanpa-ttd";
+  await q(`INSERT IGNORE INTO staf (usr_id, nama, username) VALUES (?, 'E2E Staf Tanpa TTD', 'e2e-tanpa-ttd')`, [NO_SIG_STAFF]);
+  const dosenSigs = await q(
+    `SELECT d.nidn, d.nama, m.dsnTtd ttd, ${signatureExistsSql("m.dsnTtd")} adaSql FROM dosen d JOIN widya_miko.m_dosen m ON m.dsnId = d.nidn`,
+  );
+  check("the SQL signature check agrees with hasSignature for every dosen", dosenSigs.length > 0 && dosenSigs.every((d) => Boolean(d.adaSql) === hasSignature(d.ttd)));
+  const noSigDosen = dosenSigs.find((d) => !hasSignature(d.ttd));
+  check("fixture: a dosen without a SIMIKO signature", !!noSigDosen);
+
+  // Sets one column for a while. Returns the undo.
+  const setCol = async (table, col, id, value) => {
+    const before = (await one(`SELECT ${col} v FROM ${table} WHERE id = ?`, [id])).v;
+    await q(`UPDATE ${table} SET ${col} = ? WHERE id = ?`, [value, id]);
+    return () => q(`UPDATE ${table} SET ${col} = ? WHERE id = ?`, [before, id]);
+  };
+  const problem = {
+    mahasiswaTtd: (S) => () => setCol("users", "signature_image", S.uid, null),
+    mahasiswaTidakAktif: (S) => () => setCol("users", "is_active", S.uid, 0),
+    kaprodiTtd: (S) => () => setCol("program_studi", "kaprodi_staff_usr_id", S.prodi, NO_SIG_STAFF),
+    // The Kaprodi still has to reach the page, so their account moves to the staff row as well.
+    kaprodiTtdDenganAkun: (S) => async () => {
+      const a = await setCol("program_studi", "kaprodi_staff_usr_id", S.prodi, NO_SIG_STAFF);
+      const b = await setCol("users", "staff_usr_id", S.kaprodi, NO_SIG_STAFF);
+      return async () => {
+        await a();
+        await b();
+      };
+    },
+  };
+  const warningsOf = (res) => ({ status: res.status, sig: res.data?.missingSignatures, fields: res.data?.missingFields });
+  const isEmpty = (w) => w.status === 200 && Array.isArray(w.sig) && w.sig.length === 0 && Array.isArray(w.fields) && w.fields.length === 0;
+  const sigList = (w) => (w.sig ?? []).map((s) => `${s.role}:${s.kind}`).sort().join(",");
+  const fieldList = (w) => (w.fields ?? []).map((f) => `${f.label}:${f.fixBy}`).sort().join(",");
+
+  // Break one thing, see exactly that warning on every page in `reads`, see the real step (`act`) refuse
+  // for the same reason with nothing written, put it back, see the warning gone.
+  async function warnsThenBlocks(name, { breakIt, reads, sig = "", fields = "", act, status = 400, message, untouched }) {
+    const undo = await breakIt();
+    try {
+      for (const [who, read] of reads) {
+        const res = await read();
+        const w = warningsOf(res);
+        check(`${name}: warning on the ${who} page`, w.status === 200 && sigList(w) === sig && fieldList(w) === fields, w);
+        const text = JSON.stringify(res.body ?? {});
+        check(`${name}: no signature content in the ${who} response`, !/data:image|iVBORw0KGgo|signature_image|dsnTtd/.test(text));
+      }
+      if (act) {
+        const before = JSON.stringify(await untouched());
+        expectRes(`${name}: the real step blocks for the same reason`, await act(), status, message);
+        check(`${name}: nothing written by the blocked step`, JSON.stringify(await untouched()) === before);
+      }
+    } finally {
+      await undo();
+    }
+    for (const [who, read] of reads) {
+      const w = warningsOf(await read());
+      check(`${name}: warning gone from the ${who} page once restored`, isEmpty(w), w);
+    }
+  }
+  // Same breakage, but the step is finished or the attempt was ended: the page stays quiet.
+  async function staysQuiet(name, breakIt, reads) {
+    const undo = await breakIt();
+    try {
+      for (const [who, read] of reads) {
+        const w = warningsOf(await read());
+        check(`${name}: no warning on the ${who} page`, isEmpty(w), w);
+      }
+    } finally {
+      await undo();
+    }
+  }
+  const ended = (S, breakIt) => async () => {
+    const undo = await breakIt();
+    await q(`INSERT INTO pengakhiran_skripsi (outline_id, alasan, catatan) VALUES (?, 'DIBATALKAN', 'e2e')`, [S.outlineId]);
+    return async () => {
+      await q(`DELETE FROM pengakhiran_skripsi WHERE outline_id = ?`, [S.outlineId]);
+      await undo();
+    };
+  };
+  // The dev data has no Kaprodi whose name two dosen share, so SIMIKO's answer is faked here.
+  const fakeDuplicateNames = {
+    query: (sql, params) =>
+      /c_useradm/.test(sql) ? Promise.resolve([[{ usrNama: "E2E Kaprodi" }, { usrNama: "E2E Kaprodi" }]]) : pool.query(sql, params),
+  };
+
+  async function disposisiWarnings(S, approve) {
+    const detail = `/pengajuan-disposisi-pembimbing/${S.disp.id}`;
+    const reads = [["Kaprodi disposisi", () => api("GET", detail, S.kToken)]];
+    const act = () => api("PATCH", `${detail}/review`, S.kToken, approve);
+    const untouched = async () => [
+      (await one(`SELECT status FROM pengajuan_disposisi_pembimbing WHERE id = ?`, [S.disp.id])).status,
+      await count(`SELECT COUNT(*) n FROM pengajuan_disposisi_pembimbing_file WHERE pengajuan_disposisi_pembimbing_id = ? AND file_type = 'PENGAJUAN_DISPOSISI_PEMBIMBING'`, [S.disp.id]),
+      await count(`SELECT COUNT(*) n FROM kartu_konsultasi_outline WHERE outline_id = ?`, [S.outlineId]),
+    ];
+    const base = { reads, act, untouched };
+    const p = `${S.key} disposisi`;
+    const clean = warningsOf(await reads[0][1]());
+    check(`${p}: complete data, pembimbing not chosen yet -> no warning`, isEmpty(clean), clean);
+    const own = await api("GET", detail, S.token);
+    check(`${p}: the student's own read carries no warnings`, own.status === 200 && own.data.missingSignatures === undefined, own.status);
+
+    await warnsThenBlocks(`${p}, student signature`, { ...base, breakIt: problem.mahasiswaTtd(S), sig: "Mahasiswa:MAHASISWA", message: /tanda tangan.*Mahasiswa/ });
+    await warnsThenBlocks(`${p}, Kaprodi signature`, { ...base, breakIt: problem.kaprodiTtdDenganAkun(S), sig: "Kaprodi:KAPRODI", message: /tanda tangan.*Kaprodi \(E2E Staf Tanpa TTD\)/ });
+    await warnsThenBlocks(`${p}, inactive student`, { ...base, breakIt: problem.mahasiswaTidakAktif(S), sig: "Mahasiswa:MAHASISWA_TIDAK_AKTIF", status: 409, message: /tidak aktif/ });
+    await warnsThenBlocks(`${p}, empty No HP`, { ...base, breakIt: () => setCol("pengajuan_disposisi_pembimbing", "no_hp", S.disp.id, null), fields: "No HP:MAHASISWA", message: /data berikut kosong: No HP\./ });
+    if (S.seminar) {
+      await staysQuiet(`${p}, SKS not printed on the Seminar form`, async () => {
+        const before = (await one(`SELECT sks v FROM mahasiswa WHERE npm = ?`, [S.npm])).v;
+        await q(`UPDATE mahasiswa SET sks = 0 WHERE npm = ?`, [S.npm]);
+        return () => q(`UPDATE mahasiswa SET sks = ? WHERE npm = ?`, [before, S.npm]);
+      }, reads);
+    } else {
+      await warnsThenBlocks(`${p}, empty alamat perusahaan`, { ...base, breakIt: () => setCol("pengajuan_disposisi_pembimbing", "alamat_perusahaan", S.disp.id, ""), fields: "Alamat perusahaan:MAHASISWA", message: /Alamat perusahaan/ });
+      await warnsThenBlocks(`${p}, calon pembimbing gone`, { ...base, breakIt: () => setCol("pengajuan_disposisi_pembimbing", "pembimbing2_diajukan_nidn", S.disp.id, null), fields: "Nama calon pembimbing 2 yang diajukan:MAHASISWA", message: /Nama calon pembimbing 2 yang diajukan/ });
+    }
+    await staysQuiet(`${p}, attempt ended`, ended(S, problem.mahasiswaTtd(S)), reads);
+
+    const dup = await formulirEarlyWarnings(fakeDuplicateNames, S.disp.id);
+    check(`${p}: duplicate dosen name is a warning (NAMA_GANDA)`, sigList({ sig: dup.missingSignatures }) === "Kaprodi:NAMA_GANDA" && dup.missingFields.length === 0, dup);
+    const blocked = await loadFormulirInputs(fakeDuplicateNames, S.disp.id, { pembimbing1Nidn: P1, pembimbing2Nidn: P2 }).catch((e) => e);
+    check(`${p}: the real loader still refuses a duplicate name with 409`, blocked.statusCode === 409 && /nama yang sama di SIMIKO/.test(blocked.message), blocked.message);
+  }
+
+  // Pembimbing 1's stage is SUBMITTED: the next click is the final acceptance.
+  async function konsultasiWarnings(S, st1, st2) {
+    const reads = [
+      ["Pembimbing 1", () => api("GET", `/lecturer/outline-consultations/${st1.id}`, t1)],
+      ["Pembimbing 2", () => api("GET", `/lecturer/outline-consultations/${st2.id}`, t2)],
+      ["student", () => api("GET", `/outline-consultations/me/${S.outlineId}`, S.token)],
+    ];
+    const act = () => api("POST", `/lecturer/outline-consultations/${st1.id}/reviews`, t1, { decisionStatus: "ACCEPTED", catatanKartu: "Outline disetujui" });
+    const untouched = async () => [
+      await one(`SELECT is_completed, file_name FROM kartu_konsultasi_outline WHERE outline_id = ?`, [S.outlineId]),
+      await count(`SELECT COUNT(*) n FROM konsultasi_outline_review WHERE konsultasi_outline_stage_id IN (?, ?)`, [st1.id, st2.id]),
+      await count(`SELECT COUNT(*) n FROM pengajuan_sk_penelitian WHERE outline_id = ?`, [S.outlineId]),
+    ];
+    const p = `${S.key} konsultasi`;
+    for (const [who, read] of reads) {
+      const w = warningsOf(await read());
+      check(`${p}: complete data -> no warning on the ${who} page`, isEmpty(w), w);
+    }
+
+    // The Halaman Persetujuan is made at the acceptance only while an SK window is open (A); for B it
+    // blocks later, at SK init (checked there).
+    const halaman = S.seminar ? { reads } : { reads, act, untouched };
+    await warnsThenBlocks(`${p}, Kaprodi signature`, { ...halaman, breakIt: problem.kaprodiTtd(S), sig: "Kaprodi:KAPRODI", message: /tanda tangan.*Kaprodi \(E2E Staf Tanpa TTD\)/ });
+    await warnsThenBlocks(`${p}, student signature`, { ...halaman, breakIt: problem.mahasiswaTtd(S), sig: "Mahasiswa:MAHASISWA", message: /tanda tangan.*Mahasiswa/ });
+
+    // Pembimbing 2 leaves; only the pages of those who can still open them.
+    const tanpaP2 = reads.filter(([who]) => who !== "Pembimbing 2");
+    await warnsThenBlocks(`${p}, Pembimbing 2 signature (header and paraf, listed once)`, {
+      reads: tanpaP2,
+      act,
+      untouched,
+      breakIt: async () => {
+        const a = await setCol("outline", "pembimbing2_nidn", S.outlineId, noSigDosen.nidn);
+        const b = await setCol("konsultasi_outline_stage", "pembimbing_nidn", st2.id, noSigDosen.nidn);
+        return async () => {
+          await a();
+          await b();
+        };
+      },
+      sig: "Pembimbing 2:DOSEN",
+      message: /Pembimbing 2 \(.*Paraf 1 \(Pembimbing 2\)/,
+    });
+    await warnsThenBlocks(`${p}, empty program studi`, { reads, act, untouched, breakIt: () => setCol("program_studi", "nama", S.prodi, ""), fields: "Program studi:ADMIN", message: /Kartu Konsultasi Outline belum dapat dibuat.*Program studi/ });
+
+    await staysQuiet(`${p}, inactive student (neither document checks it)`, problem.mahasiswaTidakAktif(S), reads.filter(([who]) => who !== "student"));
+    await staysQuiet(`${p}, attempt ended`, ended(S, problem.kaprodiTtd(S)), reads);
+
+    const dup = await earlyWarnings(() => loadHalamanChecks(fakeDuplicateNames, S.outlineId, signatureReader(fakeDuplicateNames, { presenceOnly: true })));
+    check(`${p}: duplicate dosen name is a warning (NAMA_GANDA)`, sigList({ sig: dup.missingSignatures }) === "Kaprodi:NAMA_GANDA", dup);
+    const blocked = await loadHalamanChecks(fakeDuplicateNames, S.outlineId, signatureReader(fakeDuplicateNames)).catch((e) => e);
+    check(`${p}: the real loader still refuses a duplicate name with 409`, blocked.statusCode === 409, blocked.message);
+    return reads;
+  }
+
+  async function skWarnings(S, verifySk, untouched) {
+    const detail = `/sk-penelitian/${S.outlineId}`;
+    const reads = [["Sekretariat SK", () => api("GET", detail, sekToken)]];
+    const base = { reads, act: verifySk, untouched };
+    const p = `${S.key} SK`;
+    const fakultasId = (await one(`SELECT fakultas_id f FROM program_studi WHERE id = ?`, [S.prodi])).f;
+    const clean = warningsOf(await reads[0][1]());
+    check(`${p}: complete data -> no warning`, isEmpty(clean), clean);
+
+    await warnsThenBlocks(`${p}, Dekan signature`, { ...base, breakIt: () => setCol("fakultas", "dekan_staff_usr_id", fakultasId, NO_SIG_STAFF), sig: "Dekan:DEKAN", message: /tanda tangan.*Dekan \(E2E Staf Tanpa TTD\)/ });
+    await warnsThenBlocks(`${p}, Kaprodi signature`, { ...base, breakIt: problem.kaprodiTtd(S), sig: "Kaprodi:KAPRODI", message: /tanda tangan.*Kaprodi/ });
+    await warnsThenBlocks(`${p}, student signature`, { ...base, breakIt: problem.mahasiswaTtd(S), sig: "Mahasiswa:MAHASISWA", message: /tanda tangan.*Mahasiswa/ });
+    await warnsThenBlocks(`${p}, inactive student (shown once)`, { ...base, breakIt: problem.mahasiswaTidakAktif(S), sig: "Mahasiswa:MAHASISWA_TIDAK_AKTIF", status: 409, message: /tidak aktif/ });
+    await warnsThenBlocks(`${p}, empty kode prodi`, { ...base, breakIt: () => setCol("program_studi", "kode", S.prodi, ""), fields: "Kode program studi:ADMIN", message: S.seminar ? /SK Penunjukan Pembimbing Seminar Bisnis Digital.*Kode program studi/ : /SK Penunjukan Pembimbing belum.*Kode program studi/ });
+    await warnsThenBlocks(`${p}, no Dekan`, { ...base, breakIt: () => setCol("fakultas", "dekan_staff_usr_id", fakultasId, null), fields: "Dekan fakultas:ADMIN", message: "Dekan belum dikonfigurasi untuk fakultas ini" });
+    if (!S.seminar) {
+      await warnsThenBlocks(`${p}, empty nama perusahaan (two letters, listed once)`, { ...base, breakIt: () => setCol("pengajuan_disposisi_pembimbing", "nama_perusahaan", S.disp.id, ""), fields: "Nama perusahaan:ADMIN", message: /Surat Keterangan.*Nama perusahaan/ });
+    }
+    await staysQuiet(`${p}, attempt ended`, ended(S, problem.mahasiswaTtd(S)), reads);
+    await staysQuiet(`${p}, read by someone who can't verify`, problem.kaprodiTtd(S), [["student SK", () => api("GET", detail, S.token)]]);
+    return reads;
+  }
+
+  section("early warnings: one list of problems, each once");
+  {
+    const merged = collectDocumentProblems([
+      { inactiveMahasiswa: true, npm: "1", nama: "X" },
+      { signatures: [{ role: "Mahasiswa", nama: "X", kind: "MAHASISWA", signatureImage: false }, { role: "Pembimbing 1", nidn: "9", kind: "DOSEN", signatureImage: null }] },
+      { signatures: [{ role: "Paraf 1 (Pembimbing 1)", nidn: "9", kind: "DOSEN", signatureImage: "" }, { role: "Kaprodi", kind: "KAPRODI", signatureImage: PNG_DATA_URL }] },
+    ]);
+    check("inactive student replaces the signature line, a dosen is listed once", sigList({ sig: merged.missingSignatures }) === "Mahasiswa:MAHASISWA_TIDAK_AKTIF,Pembimbing 1:DOSEN", merged);
+    const gone = await earlyWarnings(async () => {
+      throw Object.assign(new Error("Pengajuan tidak ditemukan"), { statusCode: 404 });
+    });
+    check("a missing record is a warning, not a failed page", gone.missingFields[0]?.label === "Pengajuan tidak ditemukan", gone);
+    const crash = await earlyWarnings(async () => {
+      throw new Error("db down");
+    }).catch((e) => e.message);
+    check("an unexpected error is not hidden", crash === "db down", crash);
+  }
+
   await openPeriod();
   const noTokenRes = await api("GET", "/outlines/latest", null);
   expectRes("no token -> 401", noTokenRes, 401);
@@ -356,8 +579,11 @@ async function run() {
       (await count(`SELECT COUNT(*) n FROM kartu_konsultasi_outline WHERE outline_id = ?`, [S.outlineId])) === 0);
     await q(`UPDATE users SET signature_image = ? WHERE id = ?`, [PNG_DATA_URL, S.uid]);
 
+    await disposisiWarnings(S, approve);
+
     expectRes("kaprodi APPROVED -> 200", await rv(S.kToken, S.disp.id, approve), 200);
     S.afterDisp = true;
+    await staysQuiet("A disposisi, already APPROVED", problem.mahasiswaTtd(S), [["Kaprodi disposisi", () => api("GET", `/pengajuan-disposisi-pembimbing/${S.disp.id}`, S.kToken)]]);
     const f = await pdfFileLike("pengajuan_disposisi_pembimbing_file", "pengajuan_disposisi_pembimbing_id", S.disp.id, "PENGAJUAN_DISPOSISI_PEMBIMBING");
     check("formulir stored once and is a PDF", Number(f.n) === 1 && Number(f.isPdf) === 1, f);
     const row = await one(`SELECT status, disposisi_at, syarat_transkrip FROM pengajuan_disposisi_pembimbing WHERE id = ?`, [S.disp.id]);
@@ -389,6 +615,7 @@ async function run() {
 
     // two parallel approvals: exactly one wins
     const approve = { status: "APPROVED", pembimbing1DitapkanNidn: P1, pembimbing2DitapkanNidn: P2, syaratTranskrip: true, syaratKtm: true, syaratSksMin: true, syaratSimulasiBisnis: true, syaratNilaiD: true };
+    await disposisiWarnings(S, approve);
     const [r1, r2] = await Promise.all([rv(S.disp.id, approve), rv(S.disp.id, approve)]);
     const statuses = [r1.status, r2.status].sort();
     check("2 parallel APPROVED -> exactly one 200 and one 409", statuses[0] === 200 && statuses[1] === 409, { statuses, m: [r1.message, r2.message] });
@@ -422,6 +649,7 @@ async function run() {
     const st1 = await stageOf(S, "PEMBIMBING_1");
     check("P1 stage opened WAITING_SUBMISSION", st1?.st === "WAITING_SUBMISSION", st1);
     expectRes("student submit to P1 -> 201", await submitConsult(S), 201);
+    const konsultasiReads = await konsultasiWarnings(S, st1, st2);
 
     if (S.key === "A") {
       check("period is open for A", true);
@@ -434,6 +662,7 @@ async function run() {
     const k = await one(`SELECT is_completed, LEFT(file_content, 7) = 'JVBERi0' isPdf, file_name FROM kartu_konsultasi_outline WHERE outline_id = ?`, [S.outlineId]);
     check("kartu is_completed=1 and kartu file is a PDF", Number(k.is_completed) === 1 && Number(k.isPdf) === 1, k);
     expectRes("submit after completion -> 409", await submitConsult(S), 409);
+    await staysQuiet(`${S.key} konsultasi, already completed`, problem.kaprodiTtd(S), konsultasiReads);
 
     if (S.key === "A") {
       const sk = await one(`SELECT id, status FROM pengajuan_sk_penelitian WHERE outline_id = ?`, [S.outlineId]);
@@ -450,6 +679,11 @@ async function run() {
       expectRes("B: init while period closed -> 409", await api("POST", `/sk-penelitian/${S.outlineId}/init`, S.token), 409);
       expectRes("B: submit before init -> 404", await api("POST", `/sk-penelitian/${S.outlineId}/submit`, S.token), 404);
       await openPeriod();
+      // What the konsultasi pages warned about while the window was closed blocks here.
+      const undoKaprodi = await problem.kaprodiTtd(S)();
+      expectRes("B: init without the Kaprodi signature -> 400", await api("POST", `/sk-penelitian/${S.outlineId}/init`, S.token), 400, /tanda tangan.*Kaprodi/);
+      await undoKaprodi();
+      check("B: still no SK row", (await count(`SELECT COUNT(*) n FROM pengajuan_sk_penelitian WHERE outline_id = ?`, [S.outlineId])) === 0);
       const init = await api("POST", `/sk-penelitian/${S.outlineId}/init`, S.token);
       expectRes("B: init after reopening -> 201", init, 201);
       S.sk = await one(`SELECT id, status FROM pengajuan_sk_penelitian WHERE outline_id = ?`, [S.outlineId]);
@@ -506,6 +740,7 @@ async function run() {
     };
 
     let before = await snap();
+    const skReads = await skWarnings(S, () => verify(S, { action: "VERIFY" }), snap);
     const pv1 = await preview(S);
     expectRes("VERIFY with wrong expectedNomorSurat -> 409 'Nomor SK berubah'", await verify(S, { action: "VERIFY", expectedNomorSurat: "999/UWDP-FTI/XXX/Skep-Skripsi/I/2020" }), 409, "Nomor SK berubah");
     await assertUntouched("wrong expected number", before);
@@ -533,6 +768,7 @@ async function run() {
     const ok = await verify(S, { action: "VERIFY", expectedNomorSurat: pv2 });
     expectRes("VERIFY -> 200", ok, 200);
     const done = await skRow(S);
+    await staysQuiet(`${S.key} SK, already COMPLETED`, problem.mahasiswaTtd(S), skReads);
     check("SK COMPLETED, nomor_surat equals the preview", done.status === "COMPLETED" && done.nomor_surat === pv2, { done, pv2 });
     check(`jenis_sk = ${S.jenisSk}`, done.jenis_sk === S.jenisSk, done);
     check(`nomor contains ${S.kode}`, (done.nomor_surat ?? "").includes(`/${S.kode}/`), done.nomor_surat);

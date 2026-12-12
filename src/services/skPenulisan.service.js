@@ -1,7 +1,7 @@
 const crypto = require("crypto");
 const { JENIS } = require("./sidangScope.service");
-const { assertSignatures, getStaffSignature } = require("../utils/signature");
-const { assertDocumentFields } = require("../utils/documentFields");
+const { signatureReader } = require("../utils/signature");
+const { assertDocumentChecks, fieldsCheck, signaturesCheck } = require("../utils/documentChecks");
 const {
   generateHalamanPersetujuanJudulDesainSkripsiFTI,
 } = require("./generateHalamanPersetujuanJudulDesainSkripsiFTI.js");
@@ -36,7 +36,7 @@ function buildStudentFileName(npm, namaMahasiswa, suffix) {
 }
 
 // Everything the Halaman Persetujuan prints, signatures included. Dosen signatures come from SIMIKO.
-async function loadHalamanInputs(conn, outlineId) {
+async function loadHalamanInputs(conn, outlineId, reader = signatureReader(conn)) {
   const [[row]] = await conn.query(
     `SELECT o.npm, o.judul, o.pembimbing1_nidn, o.pembimbing2_nidn,
             ps.nama AS program_studi_nama, ps.kaprodi_staff_usr_id,
@@ -58,23 +58,63 @@ async function loadHalamanInputs(conn, outlineId) {
   }
 
   const [[mahasiswaUser]] = await conn.query(
-    `SELECT signature_image FROM users WHERE npm = ? LIMIT 1`,
+    `SELECT ${reader.column("signature_image")} AS signature_image FROM users WHERE npm = ? LIMIT 1`,
     [row.npm],
   );
-  const dosenSignature = async (nidn) => {
-    if (!nidn) return null;
-    const [[dosen]] = await conn.query(
-      `SELECT dsnTtd AS signature_image FROM widya_miko.m_dosen WHERE dsnId = ? LIMIT 1`,
-      [nidn],
-    );
-    return dosen?.signature_image ?? null;
-  };
-  const mahasiswaSignature = mahasiswaUser?.signature_image ?? null;
-  const pembimbing1Signature = await dosenSignature(row.pembimbing1_nidn);
-  const pembimbing2Signature = await dosenSignature(row.pembimbing2_nidn);
-  const kaprodiSignature = await getStaffSignature(conn, row.kaprodi_staff_usr_id);
+  const mahasiswaSignature = reader.fromColumn(mahasiswaUser?.signature_image);
+  const pembimbing1Signature = await reader.dosen(row.pembimbing1_nidn);
+  const pembimbing2Signature = await reader.dosen(row.pembimbing2_nidn);
+  const kaprodiSignature = await reader.staff(row.kaprodi_staff_usr_id);
 
   return { row, mahasiswaSignature, pembimbing1Signature, pembimbing2Signature, kaprodiSignature };
+}
+
+function halamanChecks(inputs, judul) {
+  const { row } = inputs;
+  return [
+    signaturesCheck([
+      {
+        role: "Mahasiswa",
+        nama: row.nama_mahasiswa,
+        kind: "MAHASISWA",
+        signatureImage: inputs.mahasiswaSignature,
+      },
+      {
+        role: "Pembimbing 2",
+        nama: row.pembimbing2_nama,
+        kind: "DOSEN",
+        nidn: row.pembimbing2_nidn,
+        signatureImage: inputs.pembimbing2Signature,
+      },
+      {
+        role: "Pembimbing 1",
+        nama: row.pembimbing1_nama,
+        kind: "DOSEN",
+        nidn: row.pembimbing1_nidn,
+        signatureImage: inputs.pembimbing1Signature,
+      },
+      {
+        role: "Kaprodi",
+        nama: row.kaprodi_nama,
+        kind: "KAPRODI",
+        signatureImage: inputs.kaprodiSignature,
+      },
+    ]),
+    fieldsCheck("Halaman Persetujuan Judul", [
+      { label: "Nama mahasiswa", value: row.nama_mahasiswa },
+      { label: "NPM", value: row.npm },
+      { label: "Program studi", value: row.program_studi_nama },
+      { label: "Judul skripsi", value: judul ?? row.judul },
+      { label: "Nama pembimbing 1", value: row.pembimbing1_nama },
+      { label: "Nama pembimbing 2", value: row.pembimbing2_nama },
+      { label: "Nama Kaprodi", value: row.kaprodi_nama },
+    ]),
+  ];
+}
+
+// The Halaman Persetujuan's checks for an early warning (pass a presenceOnly reader).
+async function loadHalamanChecks(conn, outlineId, reader) {
+  return halamanChecks(await loadHalamanInputs(conn, outlineId, reader));
 }
 
 const digest = (value) =>
@@ -114,22 +154,7 @@ async function generateHalamanPersetujuanFile(conn, outlineId, { judul } = {}) {
   const inputs = await loadHalamanInputs(conn, outlineId);
   const { row, mahasiswaSignature, pembimbing1Signature, pembimbing2Signature, kaprodiSignature } = inputs;
 
-  assertSignatures([
-    { role: "Mahasiswa", nama: row.nama_mahasiswa, signatureImage: mahasiswaSignature },
-    { role: "Pembimbing 2", nama: row.pembimbing2_nama, signatureImage: pembimbing2Signature },
-    { role: "Pembimbing 1", nama: row.pembimbing1_nama, signatureImage: pembimbing1Signature },
-    { role: "Kaprodi", nama: row.kaprodi_nama, signatureImage: kaprodiSignature },
-  ]);
-
-  assertDocumentFields("Halaman Persetujuan Judul", [
-    { label: "Nama mahasiswa", value: row.nama_mahasiswa },
-    { label: "NPM", value: row.npm },
-    { label: "Program studi", value: row.program_studi_nama },
-    { label: "Judul skripsi", value: judul ?? row.judul },
-    { label: "Nama pembimbing 1", value: row.pembimbing1_nama },
-    { label: "Nama pembimbing 2", value: row.pembimbing2_nama },
-    { label: "Nama Kaprodi", value: row.kaprodi_nama },
-  ]);
+  assertDocumentChecks(halamanChecks(inputs, judul));
 
   const buffer = await generateHalamanPersetujuanJudulDesainSkripsiFTI({
     mahasiswa: {
@@ -161,4 +186,5 @@ module.exports = {
   buildStudentFileName,
   generateHalamanPersetujuanFile,
   halamanPersetujuanFingerprint,
+  loadHalamanChecks,
 };
