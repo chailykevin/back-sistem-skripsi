@@ -11,13 +11,28 @@ function newErrorCode() {
   return code;
 }
 
+// Comments and backtick names are matched only to be skipped: an apostrophe inside one would
+// otherwise shift the quote pairing and leave a value in place.
+const SQL_TOKENS =
+  /--\s[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/|`[^`]*`|'[^'\\]*(?:\\[\s\S][^'\\]*)*(?:'|$)|"[^"\\]*(?:\\[\s\S][^"\\]*)*(?:"|$)|\b\d+(?:\.\d+)?\b/g;
+
+function redactSql(sql) {
+  try {
+    return sql.replace(SQL_TOKENS, (token) => (/^['"\d]/.test(token) ? "?" : token));
+  } catch (_) {
+    return "[query removed]";
+  }
+}
+
 // Errors our own code raises carry an explicit statusCode and a message written for the user.
 // Anything without one (MySQL, Puppeteer, TypeError, ...) is an internal failure: log it under a
-// reference code the user can quote, never send its text. Request bodies are never logged: they
-// hold base64 files and passwords.
+// reference code the user can quote, never send its text. Request bodies and query values are
+// never logged: they hold base64 files and passwords.
 module.exports = (err, req, res, next) => {
   // body-parser attaches the raw request body to its parse errors.
   if (err && typeof err === "object" && "body" in err) delete err.body;
+  // mysql2 puts the full query, values included, on err.sql.
+  if (typeof err?.sql === "string") err.sql = redactSql(err.sql);
 
   if (err instanceof CustomError) {
     console.error(err);
@@ -27,7 +42,12 @@ module.exports = (err, req, res, next) => {
 
   const status = Number(err?.statusCode);
   if (Number.isInteger(status) && status >= 400 && status <= 599 && err.message) {
-    console.error(err);
+    // Node quotes part of the body in a JSON parse error's message and stack.
+    if (err.type === "entity.parse.failed") {
+      console.error(`Invalid JSON body: ${req.method} ${req.originalUrl}`);
+    } else {
+      console.error(err);
+    }
     if (res.headersSent) return next(err);
     return res.status(status).json({ ok: false, message: err.message });
   }
