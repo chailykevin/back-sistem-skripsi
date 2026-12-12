@@ -114,7 +114,7 @@ async function api(method, url, token, body) {
   if (out.message) allMessages.push({ req: `${method} ${url}`, status: out.status, message: out.message });
   if (out.status === 500) {
     await new Promise((r) => setTimeout(r, 100));
-    serverErrors.push({ req: `${method} ${url}`, message: out.message, stderr: serverLog().slice(logStart).trim().slice(0, 1500) });
+    serverErrors.push({ req: `${method} ${url}`, message: out.message, errorCode: json?.errorCode, stderr: serverLog().slice(logStart).trim().slice(0, 1500) });
   }
   return out;
 }
@@ -200,7 +200,12 @@ function report() {
     console.log(`  500 ${e.req} body=${JSON.stringify(e.message)}\n    stderr: ${e.stderr.replace(/\n/g, "\n    ")}`);
   });
   check("no 500 in the run", serverErrors.length === 0, serverErrors.map((e) => e.req));
-  check("every 500 body is the generic Indonesian message", serverErrors.every((e) => e.message === GENERIC_500));
+  check(
+    "every 500 body is the generic Indonesian message with its reference code",
+    serverErrors.every(
+      (e) => /^[A-Z2-9]{6}$/.test(e.errorCode || "") && e.message === `${GENERIC_500} (Kode: ${e.errorCode})`,
+    ),
+  );
 
   console.log(`\n${pass} passed, ${fail} failed`);
   if (failures.length) {

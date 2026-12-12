@@ -60,6 +60,6 @@ Created by the script (SQL, app schema): mahasiswa `E2E0001` (INF, `SKRIPSI`, "A
 4. SK review: `nomor_surat_perkiraan` (Sekretariat only), file NEED_REUPLOAD -> verify NEED_REVISION -> student resubmit (B `.xlsx` 400, png 200; A pdf 200) -> file VERIFIED.
 5. VERIFY failures with no partial write: wrong `expectedNomorSurat` 409, non-string 400, inactive student 409, stale preview (A: `sk_nomor_awal` row inserted) 409. Success: COMPLETED, number equals the preview, `jenis_sk`, `Skep-Skripsi` / `Skep-BD701`, SK + Surat Penyelesaian PDFs (A also Surat Keterangan + Surat Pengantar), skripsi IN_PROGRESS with the right `jalur`, second VERIFY 409.
 6. Concurrency: 12 parallel requests (6 SK submit on a COMPLETED SK, 6 konsultasi submit on a finished kartu) all 409 and under 20 s.
-7. Whole-run checks: no 500 (stderr of any 500 is printed), 500 body is the generic message, no English-looking message.
+7. Whole-run checks: no 500 (stderr of any 500 is printed), 500 body is the generic message with its `(Kode: XXXXXX)` matching `errorCode`, no English-looking message.
 
 Not covered: the text printed on the generated PDFs (no PDF text library installed), the preview race that happens *during* rendering (only the stale-before-VERIFY case can be simulated without hooks), missing Kaprodi/Dekan/pembimbing signatures in SIMIKO (all present in the dev copy), `GET` list endpoints.
