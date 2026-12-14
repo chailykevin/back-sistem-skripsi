@@ -60,7 +60,7 @@ Created by the script (SQL, app schema): mahasiswa `E2E0001` (INF, `SKRIPSI`, "A
 
 1. Outline: create, non-string file 400, double create 409, 5001-char note 400, NEED_REVISION -> resubmit (new version) -> ACCEPTED, re-review 409.
 2. Disposisi: A (pembimbing + transkrip + surat pengantar) and B (Form Pengajuan Topik Seminar: no pembimbing, transkrip png + KTM); 300-char alamat 400; Seminar with pembimbing / without KTM 400; NEED_REVISION, resubmit without the required re-upload 400 then 200; missing student signature at approval 400 with nothing written; APPROVED produces a PDF formulir, outline pembimbing, kartu and PEMBIMBING_2 stage; double review 409 "sudah direview"; 2 parallel approvals give one 200, one 409, one formulir.
-3. Konsultasi outline: submit, submit while SUBMITTED 409, P2 NEED_REVISION -> resubmit -> CONTINUE, P1 submit -> ACCEPTED, kartu PDF + `is_completed`. A with the SK window open: SK auto-created SUBMITTED with 5 files. B with the window closed: no SK, `SK_PENELITIAN_WAITING_PERIOD`, init 409 while closed, reopen, init 201, init again 409, submit 200.
+3. Konsultasi outline: submit, submit while SUBMITTED 409, P2 NEED_REVISION -> resubmit -> CONTINUE (student told to upload, P1 notified only by that upload), P1 submit -> ACCEPTED, kartu PDF + `is_completed`. A with the SK window open: SK auto-created SUBMITTED with 5 files. B with the window closed: no SK, `SK_PENELITIAN_WAITING_PERIOD`, init 409 while closed, reopen, init 201, init again 409, submit 200.
 4. SK review: `nomor_surat_perkiraan` (Sekretariat only), file NEED_REUPLOAD -> verify NEED_REVISION -> student resubmit (B `.xlsx` 400, png 200; A pdf 200) -> file VERIFIED.
 5. VERIFY failures with no partial write: wrong `expectedNomorSurat` 409, non-string 400, inactive student 409, stale preview (A: `sk_nomor_awal` row inserted) 409. Success: COMPLETED, number equals the preview, `jenis_sk`, `Skep-Skripsi` / `Skep-BD701`, SK + Surat Penyelesaian PDFs (A also Surat Keterangan + Surat Pengantar), skripsi IN_PROGRESS with the right `jalur`, second VERIFY 409.
 6. Concurrency: 12 parallel requests (6 SK submit on a COMPLETED SK, 6 konsultasi submit on a finished kartu) all 409 and under 20 s.
@@ -80,3 +80,39 @@ node scripts/e2e/data-readiness.e2e.js
 Covers: access (401, 403 per role), no signature content in the response, the verdict on every Kaprodi/Dekan compared with `getStaffSignature`, SK period open/scheduled/over, no Sekretariat or students, missing fakultas/prodi data, Kaprodi missing/inactive/unknown to SIMIKO/duplicate name, pembimbing without a usable signature or account and fewer than two, students in the flow without a signature or an active account, and Bisnis Digital without a tahap. Needs INF with two ready pembimbing.
 
 `outline-sk.e2e.js` also checks that the page reports the problem in every setup case where the real step blocks (Kaprodi, Dekan, kode prodi).
+
+# E2E: Konsultasi Skripsi
+
+`konsultasi-skripsi.e2e.js` takes three fresh students to a COMPLETED SK through the real API, then through Konsultasi Skripsi: an INF student from Bab 1 to the finished kartu, a Bisnis Digital student from Bab 1 to the Seminar pause after Bab 3, and a second INF student whose skripsi Kaprodi ends halfway. **It only runs on a copy of the dev DB:** it refuses the `DB_NAME` of `.env` and any name without `e2e` in it. `widya_miko` is never written (checksum compared at the end).
+
+```bash
+# 1. copy the dev DB
+node scripts/e2e/snapshot.js backup sistem-skripsi-wd-local-e2e-konsultasi
+# 2. run (starts the backend on port 3101 with SMTP at a dead port; never touches 3001)
+DB_NAME=sistem-skripsi-wd-local-e2e-konsultasi node scripts/e2e/konsultasi-skripsi.e2e.js
+# 3. drop the copy (in MySQL)
+DROP DATABASE `sistem-skripsi-wd-local-e2e-konsultasi`;
+```
+
+Use a fresh copy for every run. `E2E_PDF_DIR=<folder>` saves the kartu PDFs. Takes about 3 minutes. The copy has no foreign keys.
+
+## Fixtures
+
+Created by the script: mahasiswa `E2E0011` (INF, "A"), `E2E0012` (BD, Seminar, "B") and `E2E0013` (INF, "C"), and a `staf` row `e2e-tanpa-ttd` that SIMIKO doesn't know, standing in for a Kaprodi without a signature. Picked from the dev data: two pembimbing eligible for INF and BD with a SIMIKO signature, a third dosen, a dosen without a signature, the Kaprodi of prodi 7 and 9, a Sekretariat user. A missing signature is made by pointing the stage, skripsi or prodi at someone who has none. The SK date and the review dates are moved back before the last acceptance, so a wrong date on the kartu shows.
+
+Every refused step is compared row by row before and after (konsultasi, kartu, skripsi, pengajuan sidang drafts and files, notifications). If the app lets one through, the test fails and puts the rows back, so the rest of the run still means something.
+
+## Covers
+
+1. Normal path: every Bab, Pembimbing 2 then Pembimbing 1, revision rounds, reviewer files (.pdf and .docx), the next stage opening. After CONTINUE the student is told to upload for Pembimbing 1, who is notified only by that upload.
+2. The end. A: kartu PDF, skripsi COMPLETED, Skripsi drafts in the open sidang period. B: Bab 1-3 kartu, skripsi IN_PROGRESS, no Bab 4, Seminar drafts without a period, `pausedForSeminar`.
+3. Missing data: a pembimbing's signature in the middle and at the last acceptance, the Kaprodi's, both, no Kaprodi, and empty printed fields (SK number and date, names, program studi). The one allowed blank, the SK of an ex-Seminar student that isn't issued yet, goes through. A crash halfway the last acceptance (a trigger) rolls everything back.
+4. Wrong order: upload before starting, while a review waits, after the end; review without an upload, twice, of a finished Bab; asking for a later Bab; starting twice.
+5. Wrong person: another student, another dosen, the other pembimbing, another prodi's Kaprodi, Sekretariat, no login, on writes, details, lists and the four downloads.
+6. Bad input: file type, over 10 MB (exactly 10 MB is accepted), file name length, missing or non-text file or note, notes of 5001 and 70000 characters, unknown decisions.
+7. Double click on start, upload, CONTINUE and the last acceptance: one succeeds, one 409, one kartu, one set of drafts.
+8. Akhiri skripsi: uploads, reviews and starting are refused; reading still works.
+9. The kartu PDF: names, number, dates, every note and one row per review (needs `pdftotext`, part of Git for Windows; skipped without it), one page for B and two for A.
+10. Six requests at once (uploads, starts, reviews). The backend is started with `DB_CONNECTION_LIMIT=3`, so six are enough to find a handler that holds one connection while asking for another. Whole run: no unexpected 500, no English-looking message.
+
+Not covered: Bab 4-5 of a Bisnis Digital student (needs the Seminar first), a title or review changing *while* the kartu is being rendered, two dosen sharing the Kaprodi's name, the paraf images (look at the saved PDFs).
