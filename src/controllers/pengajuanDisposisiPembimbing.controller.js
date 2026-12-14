@@ -9,7 +9,9 @@ const {
   getKaprodiUserIds,
 } = require("../utils/identity");
 const { getCurrentOutlineId } = require("../services/outline.service");
-const { assertAttemptActive, assertNotEnded } = require("../services/akhiriSkripsi.service");
+const { assertAttemptActive, assertNotEnded, isAttemptEnded } = require("../services/akhiriSkripsi.service");
+const { formulirEarlyWarnings } = require("../services/disposisiFormulir.service");
+const { NO_PROBLEMS } = require("../utils/documentChecks");
 const { assertSignatures } = require("../utils/signature");
 const { BULAN_ROMAWI } = require("../utils/dates");
 const { mimeFromFileName } = require("../utils/mime");
@@ -712,7 +714,12 @@ exports.getById = async (req, res, next) => {
       const hydrated = await hydratePengajuanDisposisiPembimbingReadData(
         rows[0],
       );
-      return res.json({ ok: true, data: hydrated });
+      const { missingSignatures, missingFields } =
+        rows[0].status !== "APPROVED" &&
+        !(await isAttemptEnded(db, { outlineId: rows[0].outline_id }))
+          ? await formulirEarlyWarnings(db, id)
+          : NO_PROBLEMS;
+      return res.json({ ok: true, data: { ...hydrated, missingSignatures, missingFields } });
     }
 
     return res.status(403).json({ ok: false, message: "Anda tidak memiliki akses" });

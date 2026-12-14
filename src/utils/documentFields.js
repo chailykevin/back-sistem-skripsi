@@ -5,8 +5,12 @@ function isBlank(value) {
   return value == null || String(value).trim() === "";
 }
 
+function findMissingFields(fields) {
+  return fields.filter((f) => isBlank(f.value));
+}
+
 function assertDocumentFields(documentName, fields) {
-  const missing = fields.filter((f) => isBlank(f.value)).map((f) => f.label);
+  const missing = findMissingFields(fields).map((f) => f.label);
   if (missing.length > 0) {
     const err = new Error(
       `${documentName} belum dapat dibuat karena data berikut kosong: ${missing.join(", ")}. Mohon hubungi admin untuk melengkapi data tersebut.`,
@@ -17,4 +21,4 @@ function assertDocumentFields(documentName, fields) {
   }
 }
 
-module.exports = { assertDocumentFields };
+module.exports = { assertDocumentFields, findMissingFields };

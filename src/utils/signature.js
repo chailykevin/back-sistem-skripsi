@@ -13,10 +13,19 @@ function hasSignature(signatureValue) {
   );
 }
 
+// What signatureReader returns in presenceOnly mode for a staff account whose name several dosen share.
+const NAMA_GANDA = Symbol("NAMA_GANDA");
+
+// The checks whose signature is missing. `signatureImage` is the stored signature, or in a
+// presenceOnly read (see signatureReader) just whether there is one.
+function findMissingSignatures(checks) {
+  return checks.filter(({ signatureImage }) =>
+    typeof signatureImage === "boolean" ? !signatureImage : !hasSignature(signatureImage),
+  );
+}
+
 function assertSignatures(checks) {
-  const missing = checks
-    .filter((c) => !hasSignature(c.signatureImage))
-    .map((c) => ({ role: c.role, nama: c.nama ?? "" }));
+  const missing = findMissingSignatures(checks).map((c) => ({ role: c.role, nama: c.nama ?? "" }));
   if (missing.length > 0) {
     const detail = missing
       .map((m) => `${m.role}${m.nama ? ` (${m.nama})` : ""}`)
@@ -109,10 +118,14 @@ function inactiveMahasiswaMessage(npm, nama) {
 // A student with no account at all is left to the signature check.
 async function assertMahasiswaActive(queryable, npm, nama) {
   if ((await mahasiswaAccountActive(queryable, npm)) === false) {
-    const err = new Error(inactiveMahasiswaMessage(npm, nama));
-    err.statusCode = 409;
-    throw err;
+    throwInactiveMahasiswa(npm, nama);
   }
+}
+
+function throwInactiveMahasiswa(npm, nama) {
+  const err = new Error(inactiveMahasiswaMessage(npm, nama));
+  err.statusCode = 409;
+  throw err;
 }
 
 // SQL twin of hasSignature for a column: true only when it is a data URL or raw base64 whose
@@ -186,7 +199,45 @@ async function roleSignatureExists(queryable, roleCode) {
   return Boolean(rows[0]?.has_signature);
 }
 
+// How a document loader reads its signatures. By default the stored signatures themselves, to render
+// them. With presenceOnly (the early warnings on a read) only whether each one exists: no signature
+// leaves the database, a dosen needed several times is looked up once, and an ambiguous staff name is
+// returned as NAMA_GANDA instead of failing the read with getStaffSignature's 409.
+function signatureReader(queryable, { presenceOnly = false } = {}) {
+  if (!presenceOnly) {
+    return {
+      presenceOnly,
+      dosen: (nidn) => getDosenSignature(queryable, nidn),
+      staff: (staffUsrId) => getStaffSignature(queryable, staffUsrId),
+      column: (column) => column,
+      fromColumn: (value) => value ?? null,
+    };
+  }
+  const dosenByNidn = new Map();
+  return {
+    presenceOnly,
+    dosen: async (nidn) => {
+      if (!dosenByNidn.has(nidn)) dosenByNidn.set(nidn, await dosenSignatureExists(queryable, nidn));
+      return dosenByNidn.get(nidn);
+    },
+    staff: async (staffUsrId) => {
+      try {
+        return await staffSignatureExists(queryable, staffUsrId);
+      } catch (err) {
+        if (err.statusCode !== 409) throw err;
+        return NAMA_GANDA;
+      }
+    },
+    column: signatureExistsSql,
+    fromColumn: Boolean,
+  };
+}
+
 module.exports = {
+  NAMA_GANDA,
+  signatureReader,
+  findMissingSignatures,
+  throwInactiveMahasiswa,
   hasSignature,
   assertSignatures,
   getStaffSignature,

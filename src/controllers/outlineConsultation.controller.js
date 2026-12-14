@@ -10,13 +10,25 @@ const {
 const {
   generateHalamanPersetujuanFile,
   getSkPenulisanNameForOutline,
+  loadHalamanChecks,
 } = require("../services/skPenulisan.service");
 const { getStudentNpm, getLecturerNidn, getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity");
 const { getSkSubmissionPeriod } = require("../services/outlineSubmissionPeriod.service");
 const { getCurrentOutlineId } = require("../services/outline.service");
-const { assertAttemptActive, assertNotEnded, notEnded } = require("../services/akhiriSkripsi.service");
-const { hasSignature, assertSignatures } = require("../utils/signature");
-const { assertDocumentFields } = require("../utils/documentFields");
+const {
+  assertAttemptActive,
+  assertNotEnded,
+  isAttemptEnded,
+  notEnded,
+} = require("../services/akhiriSkripsi.service");
+const { hasSignature, signatureReader } = require("../utils/signature");
+const {
+  NO_PROBLEMS,
+  assertDocumentChecks,
+  earlyWarnings,
+  fieldsCheck,
+  signaturesCheck,
+} = require("../utils/documentChecks");
 const {
   resolveActiveKonsultasiOutlineStage: resolveActiveStage,
 } = require("../utils/workflowStage");
@@ -227,8 +239,8 @@ async function getKartuLogs(queryable, kartuId, { withSignatures = false } = {})
 }
 
 // Every header field the kartu prints; a blank one blocks the final kartu and the preview alike.
-function assertKartuFields(kartu) {
-  assertDocumentFields("Kartu Konsultasi Outline", [
+function kartuFieldsCheck(kartu) {
+  return fieldsCheck("Kartu Konsultasi Outline", [
     { label: "Nama mahasiswa", value: kartu.nama_mahasiswa },
     { label: "NPM", value: kartu.npm },
     { label: "Program studi", value: kartu.program_studi_nama },
@@ -236,6 +248,67 @@ function assertKartuFields(kartu) {
     { label: "Nama pembimbing 1", value: kartu.pembimbing1_nama },
     { label: "Nama pembimbing 2", value: kartu.pembimbing2_nama },
   ]);
+}
+
+// The final kartu goes into the SK Penelitian as an auto-verified file, so it must not be stored with a
+// blank field, header signature or paraf.
+function finalKartuChecks(kartu, logs) {
+  return [
+    kartuFieldsCheck(kartu),
+    signaturesCheck([
+      {
+        role: "Pembimbing 1",
+        nama: kartu.pembimbing1_nama,
+        kind: "DOSEN",
+        nidn: kartu.pembimbing1_nidn,
+        signatureImage: kartu.pembimbing1_signature,
+      },
+      {
+        role: "Pembimbing 2",
+        nama: kartu.pembimbing2_nama,
+        kind: "DOSEN",
+        nidn: kartu.pembimbing2_nidn,
+        signatureImage: kartu.pembimbing2_signature,
+      },
+      ...logs.map((log, index) => ({
+        role: `Paraf ${index + 1} (${getStageLabel(log.stage)})`,
+        nama: log.reviewer_nama,
+        kind: "DOSEN",
+        nidn: log.reviewer_nidn,
+        signatureImage: log.reviewer_signature,
+      })),
+    ]),
+  ];
+}
+
+// What the final Pembimbing 1 acceptance (kartu) and the Halaman Persetujuan after it would refuse for
+// right now. The kartu is checked as it will be then, with both pembimbing signed off.
+async function finalAcceptanceWarnings(kartu) {
+  if (Number(kartu.is_completed) || (await isAttemptEnded(db, { outlineId: kartu.outline_id }))) {
+    return NO_PROBLEMS;
+  }
+  return earlyWarnings(async () => {
+    const reader = signatureReader(db, { presenceOnly: true });
+    const [logs] = await db.query(
+      `SELECT s.stage, s.pembimbing_nidn AS reviewer_nidn, d.nama AS reviewer_nama
+       FROM konsultasi_outline_stage s
+       JOIN konsultasi_outline_review r ON r.konsultasi_outline_stage_id = s.id
+       LEFT JOIN dosen d ON d.nidn = s.pembimbing_nidn
+       WHERE s.kartu_konsultasi_outline_id = ?
+       ORDER BY r.reviewed_at ASC, r.id ASC`,
+      [kartu.id],
+    );
+    for (const log of logs) log.reviewer_signature = await reader.dosen(log.reviewer_nidn);
+    const finalKartu = {
+      ...kartu,
+      pembimbing1_signature: await reader.dosen(kartu.pembimbing1_nidn),
+      pembimbing2_signature: await reader.dosen(kartu.pembimbing2_nidn),
+    };
+    return [
+      ...finalKartuChecks(finalKartu, logs),
+      ...(await loadHalamanChecks(db, kartu.outline_id, reader)),
+    ];
+  });
 }
 
 function buildKartuPdfData(kartu, logs) {
@@ -429,27 +502,8 @@ async function prepareFinalAcceptance(
   };
 }
 
-// Blocking: the final kartu goes into the SK Penelitian as an auto-verified file, so it must not be
-// stored with a blank header signature or paraf.
 async function renderFinalKartuPdf(kartu, logs) {
-  assertKartuFields(kartu);
-  assertSignatures([
-    {
-      role: "Pembimbing 1",
-      nama: kartu.pembimbing1_nama,
-      signatureImage: kartu.pembimbing1_signature,
-    },
-    {
-      role: "Pembimbing 2",
-      nama: kartu.pembimbing2_nama,
-      signatureImage: kartu.pembimbing2_signature,
-    },
-    ...logs.map((log, index) => ({
-      role: `Paraf ${index + 1} (${getStageLabel(log.stage)})`,
-      nama: log.reviewer_nama,
-      signatureImage: log.reviewer_signature,
-    })),
-  ]);
+  assertDocumentChecks(finalKartuChecks(kartu, logs));
 
   const outputBuffer = await generateKartuKonsultasiOutlineFTI(
     buildKartuPdfData(kartu, logs),
@@ -738,10 +792,13 @@ exports.getMyDetail = async (req, res, next) => {
     const hasPendingTitleChange = titleChanges.some((t) =>
       TITLE_CHANGE_PENDING_STATUSES.includes(t.status),
     );
+    const { missingSignatures, missingFields } = await finalAcceptanceWarnings(kartu);
 
     return res.json({
       ok: true,
       data: {
+        missingSignatures,
+        missingFields,
         kartu,
         stages,
         latestSubmissionOverall: submissions[0] ?? null,
@@ -1286,7 +1343,7 @@ exports.previewKartuPdf = async (req, res, next) => {
       return res.status(403).json({ ok: false, message: "Anda tidak memiliki akses" });
     }
 
-    assertKartuFields(kartu);
+    assertDocumentChecks([kartuFieldsCheck(kartu)]);
     const logs = await getKartuLogs(db, kartu.id, { withSignatures: true });
     const outputBuffer = await generateKartuKonsultasiOutlineFTI(
       buildKartuPdfData(kartu, logs),
@@ -1836,10 +1893,15 @@ exports.getLecturerStageDetail = async (req, res, next) => {
       row.stage_pembimbing_nidn === nidn
         ? (titleChanges.find((t) => t.status === awaitingStatus) ?? null)
         : null;
+    const { missingSignatures, missingFields } = await finalAcceptanceWarnings(
+      await getKartuByOutlineId(row.kartu_outline_id),
+    );
 
     return res.json({
       ok: true,
       data: {
+        missingSignatures,
+        missingFields,
         pendingTitleChange,
         titleChanges,
         stage: {

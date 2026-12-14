@@ -39,17 +39,21 @@ const {
   getKaprodiProgramStudiIds,
   isKaprodiOfProgramStudi,
 } = require("../utils/identity");
-const {
-  assertMahasiswaActive,
-  assertSignatures,
-  getStaffSignature,
-} = require("../utils/signature");
+const { mahasiswaAccountActive, signatureReader } = require("../utils/signature");
 const { formatTanggal } = require("../utils/dates");
-const { assertDocumentFields } = require("../utils/documentFields");
+const {
+  NO_PROBLEMS,
+  activeMahasiswaCheck,
+  assertDocumentChecks,
+  earlyWarnings,
+  fieldsCheck,
+  setupCheck,
+  signaturesCheck,
+} = require("../utils/documentChecks");
 const { mimeFromFileName } = require("../utils/mime");
 const { UPLOAD_RULES, validateUpload } = require("../utils/upload");
 const { getSkSubmissionPeriod } = require("../services/outlineSubmissionPeriod.service");
-const { assertAttemptActive, assertNotEnded } = require("../services/akhiriSkripsi.service");
+const { assertAttemptActive, assertNotEnded, isAttemptEnded } = require("../services/akhiriSkripsi.service");
 
 const MIME_PDF = "application/pdf";
 
@@ -71,8 +75,14 @@ const digest = (value) =>
 
 // Everything the SK documents print, with the blocking checks (signatures, empty fields). Run with the
 // pool before the transaction (to render) and again with the connection inside it (to fingerprint), so
-// both refuse for the same reasons.
-async function loadSkInputs(queryable, outlineId, jenisSk) {
+// both refuse for the same reasons. With a presenceOnly reader (the early warning on GET) nothing is
+// refused; the same checks are only returned, as `checks`.
+async function loadSkInputs(queryable, outlineId, jenisSk, reader = signatureReader(queryable)) {
+  const checks = [];
+  const addChecks = (...added) => {
+    if (!reader.presenceOnly) assertDocumentChecks(added);
+    checks.push(...added);
+  };
   const isSeminar = jenisSk === JENIS.SEMINAR_BISNIS_DIGITAL;
   const [[kartu]] = await queryable.query(
     `SELECT o.npm, o.judul AS judul_skripsi, o.program_studi_id,
@@ -120,76 +130,97 @@ async function loadSkInputs(queryable, outlineId, jenisSk) {
     throw Object.assign(new Error("Program studi tidak ditemukan"), {
       statusCode: 400,
     });
-  if (!ps.f_kode || !ps.dekan_staff_usr_id) {
-    throw Object.assign(
-      new Error("Dekan belum dikonfigurasi untuk fakultas ini"),
-      { statusCode: 400 },
-    );
-  }
+  addChecks(
+    setupCheck("Dekan belum dikonfigurasi untuk fakultas ini", [
+      { label: "Kode fakultas", value: ps.f_kode },
+      { label: "Dekan fakultas", value: ps.dekan_staff_usr_id },
+    ]),
+  );
 
   const [[dekan]] = await queryable.query(
     `SELECT s.nama AS nama_dekan FROM staf s WHERE s.usr_id = ? LIMIT 1`,
     [ps.dekan_staff_usr_id],
   );
-  if (!dekan)
-    throw Object.assign(new Error("Dekan belum dikonfigurasi"), {
-      statusCode: 400,
-    });
-  const dekanSignature = await getStaffSignature(queryable, ps.dekan_staff_usr_id);
-  const kaprodiSignature = await getStaffSignature(queryable, ps.kaprodi_staff_usr_id);
+  addChecks(
+    setupCheck("Dekan belum dikonfigurasi", [
+      { label: "Dekan fakultas", value: dekan ? ps.dekan_staff_usr_id : null },
+    ]),
+  );
+  const dekanSignature = await reader.staff(ps.dekan_staff_usr_id);
+  const kaprodiSignature = await reader.staff(ps.kaprodi_staff_usr_id);
 
   const [[mahasiswaUser]] = await queryable.query(
-    `SELECT signature_image FROM users WHERE npm = ? AND is_active = 1 LIMIT 1`,
+    `SELECT ${reader.column("signature_image")} AS signature_image
+     FROM users WHERE npm = ? AND is_active = 1 LIMIT 1`,
     [kartu.npm],
   );
+  const mahasiswaSignature = reader.fromColumn(mahasiswaUser?.signature_image);
 
-  await assertMahasiswaActive(queryable, kartu.npm, kartu.nama_mahasiswa);
-  assertSignatures([
-    { role: "Dekan", nama: dekan.nama_dekan, signatureImage: dekanSignature },
-    { role: "Kaprodi", nama: ps.nama_kaprodi, signatureImage: kaprodiSignature },
-    {
-      role: "Mahasiswa",
+  addChecks(
+    activeMahasiswaCheck({
+      npm: kartu.npm,
       nama: kartu.nama_mahasiswa,
-      signatureImage: mahasiswaUser?.signature_image,
-    },
-  ]);
+      active: await mahasiswaAccountActive(queryable, kartu.npm),
+    }),
+    signaturesCheck([
+      // Without a Dekan, the setup problem above already says it.
+      ...(dekan
+        ? [{ role: "Dekan", nama: dekan.nama_dekan, kind: "DEKAN", signatureImage: dekanSignature }]
+        : []),
+      { role: "Kaprodi", nama: ps.nama_kaprodi, kind: "KAPRODI", signatureImage: kaprodiSignature },
+      {
+        role: "Mahasiswa",
+        nama: kartu.nama_mahasiswa,
+        kind: "MAHASISWA",
+        signatureImage: mahasiswaSignature,
+      },
+    ]),
+  );
 
   const skDocumentName = isSeminar
     ? "SK Penunjukan Pembimbing Seminar Bisnis Digital"
     : "SK Penunjukan Pembimbing";
-  assertDocumentFields(skDocumentName, [
-    { label: "Nama mahasiswa", value: kartu.nama_mahasiswa },
-    { label: "NPM", value: kartu.npm },
-    { label: "Program studi", value: kartu.program_studi_nama },
-    { label: "Kode program studi", value: ps.ps_kode },
-    { label: "Judul", value: kartu.judul_skripsi },
-    { label: "Nama pembimbing 1", value: kartu.pembimbing1_nama },
-    { label: "Nama pembimbing 2", value: kartu.pembimbing2_nama },
-    { label: "Nama Dekan", value: dekan.nama_dekan },
-  ]);
-  assertDocumentFields("Surat Penyelesaian Skripsi", [
-    { label: "Nama Kaprodi", value: ps.nama_kaprodi },
-  ]);
+  addChecks(
+    fieldsCheck(skDocumentName, [
+      { label: "Nama mahasiswa", value: kartu.nama_mahasiswa },
+      { label: "NPM", value: kartu.npm },
+      { label: "Program studi", value: kartu.program_studi_nama },
+      { label: "Kode program studi", value: ps.ps_kode },
+      { label: "Judul", value: kartu.judul_skripsi },
+      { label: "Nama pembimbing 1", value: kartu.pembimbing1_nama },
+      { label: "Nama pembimbing 2", value: kartu.pembimbing2_nama },
+      ...(dekan ? [{ label: "Nama Dekan", value: dekan.nama_dekan }] : []),
+    ]),
+    fieldsCheck("Surat Penyelesaian Skripsi", [
+      { label: "Nama Kaprodi", value: ps.nama_kaprodi },
+    ]),
+  );
 
   let dataPengantar = null;
   if (pj.perlu_surat_pengantar) {
-    assertDocumentFields("Surat Keterangan", [
-      { label: "Nama perusahaan", value: pj.nama_perusahaan },
-    ]);
-    dataPengantar = await getSuratPengantarPenelitianData(queryable, pj.id);
+    addChecks(
+      fieldsCheck("Surat Keterangan", [
+        { label: "Nama perusahaan", value: pj.nama_perusahaan },
+      ]),
+    );
+    dataPengantar = await getSuratPengantarPenelitianData(queryable, pj.id, {
+      withSignature: !reader.presenceOnly,
+    });
     if (!dataPengantar) {
       throw Object.assign(
         new Error("Data Surat Pengantar Penelitian tidak ditemukan"),
         { statusCode: 400 },
       );
     }
-    assertDocumentFields("Surat Pengantar Penelitian", [
-      { label: "Nomor surat pengantar", value: dataPengantar.nomorSurat },
-      { label: "Nama perusahaan", value: dataPengantar.penerima.namaPerusahaan },
-      { label: "Alamat perusahaan", value: dataPengantar.penerima.alamatPerusahaan },
-      { label: "Judul skripsi", value: dataPengantar.mahasiswa.judulSkripsi },
-      { label: "Nama Kaprodi", value: dataPengantar.ketuaProgramStudi.nama },
-    ]);
+    addChecks(
+      fieldsCheck("Surat Pengantar Penelitian", [
+        { label: "Nomor surat pengantar", value: dataPengantar.nomorSurat },
+        { label: "Nama perusahaan", value: dataPengantar.penerima.namaPerusahaan },
+        { label: "Alamat perusahaan", value: dataPengantar.penerima.alamatPerusahaan },
+        { label: "Judul skripsi", value: dataPengantar.mahasiswa.judulSkripsi },
+        { label: "Nama Kaprodi", value: dataPengantar.ketuaProgramStudi.nama },
+      ]),
+    );
   }
 
   return {
@@ -200,9 +231,19 @@ async function loadSkInputs(queryable, outlineId, jenisSk) {
     dekan,
     dekanSignature,
     kaprodiSignature,
-    mahasiswaSignature: mahasiswaUser?.signature_image ?? null,
+    mahasiswaSignature,
     dataPengantar,
+    checks,
   };
+}
+
+// What VERIFY would refuse for right now, shown to Sekretariat before they click it.
+function skEarlyWarnings(outlineId) {
+  return earlyWarnings(async () => {
+    const reader = signatureReader(db, { presenceOnly: true });
+    const jenisSk = await jenisSkForOutline(db, outlineId);
+    return (await loadSkInputs(db, outlineId, jenisSk, reader)).checks;
+  });
 }
 
 // What the transaction compares with the inputs the documents were rendered from: any printed field,
@@ -618,8 +659,7 @@ exports.getSkPenelitian = async (req, res, next) => {
          m.nama AS nama_mahasiswa,
          m.tahap_tugas_akhir,
          o.judul AS judul_skripsi,
-         ps.nama AS program_studi_nama,
-         (SELECT MAX(u.is_active) FROM users u WHERE u.npm = o.npm) AS mahasiswa_aktif
+         ps.nama AS program_studi_nama
        FROM pengajuan_sk_penelitian sk
        JOIN outline o ON o.id = sk.outline_id
        LEFT JOIN mahasiswa m ON m.npm = o.npm
@@ -649,7 +689,14 @@ exports.getSkPenelitian = async (req, res, next) => {
         ? await previewNomorSkForOutline(db, outlineId)
         : null;
 
-    return res.json({ ok: true, data: { sk, files } });
+    const { missingSignatures, missingFields } =
+      sk.status !== "COMPLETED" &&
+      req.user.hasRole("SEKRETARIAT") &&
+      !(await isAttemptEnded(db, { outlineId }))
+        ? await skEarlyWarnings(outlineId)
+        : NO_PROBLEMS;
+
+    return res.json({ ok: true, data: { sk, files, missingSignatures, missingFields } });
   } catch (err) {
     next(err);
   }
