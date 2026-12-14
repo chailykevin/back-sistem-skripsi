@@ -2,6 +2,8 @@
 // student (INF) and a Seminar Bisnis Digital student (BD). Writes to the dev DB (SQL fixtures + real
 // API writes): run backup first, restore after. See README.md.
 //   node scripts/e2e/outline-sk.e2e.js
+// E2E_PDF_DIR=<folder> also saves every PDF the run generated there, to look at them by eye.
+const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 const ROOT = path.resolve(__dirname, "../..");
@@ -218,6 +220,27 @@ function report() {
   }
 }
 
+async function savePdfs(students, dir) {
+  section("saved PDFs");
+  for (const S of students) {
+    const target = path.join(dir, S.label.replace("/", " - "));
+    fs.mkdirSync(target, { recursive: true });
+    const rows = await q(
+      `SELECT 1 urutan, file_name, file_content FROM pengajuan_disposisi_pembimbing_file
+       WHERE pengajuan_disposisi_pembimbing_id = ? AND file_type = 'PENGAJUAN_DISPOSISI_PEMBIMBING'
+       UNION ALL SELECT 2, file_name, file_content FROM kartu_konsultasi_outline WHERE outline_id = ?
+       UNION ALL SELECT 3, file_name, file_content FROM pengajuan_sk_penelitian_files WHERE pengajuan_sk_penelitian_id = ? AND file_type = 'HALAMAN_PERSETUJUAN'
+       UNION ALL SELECT 4, file_name, file_content FROM pengajuan_sk_penelitian_files WHERE pengajuan_sk_penelitian_id = ? AND source = 'GENERATED'`,
+      [S.disp.id, S.outlineId, S.sk.id, S.sk.id],
+    );
+    rows.forEach((row, i) => {
+      const file = path.join(target, `${i + 1}. ${row.file_name}`);
+      fs.writeFileSync(file, Buffer.from(row.file_content, "base64"));
+      console.log("  " + file);
+    });
+  }
+}
+
 async function createStudent({ npm, nama, prodiId, tahap, sks }) {
   await q(
     `INSERT INTO mahasiswa (npm, nama, sks, program_studi_id, tahap_tugas_akhir) VALUES (?, ?, ?, ?, ?)
@@ -274,8 +297,8 @@ async function run() {
   const lec1 = d1.uid; // Pembimbing 1
   const lec2 = d2.uid; // Pembimbing 2
 
-  const A = { key: "A", label: "INF/Skripsi", npm: "E2E0001", prodi: 7, kaprodi: kaprodiInf, jenisSk: "SKRIPSI", kode: "Skep-Skripsi", seminar: false };
-  const B = { key: "B", label: "BD/Seminar", npm: "E2E0002", prodi: 9, kaprodi: kaprodiBd, jenisSk: "SEMINAR_BISNIS_DIGITAL", kode: "Skep-BD701", seminar: true };
+  const A = { key: "A", label: "INF/Skripsi", npm: "E2E0001", prodi: 7, kaprodi: kaprodiInf, jenisSk: "SKRIPSI", kode: "Skep-Skripsi", seminar: false, judul: "Perancangan Sistem Informasi Administrasi Skripsi Berbasis Web dengan Metode Agile pada Fakultas Teknologi Informasi Universitas Widya Dharma Pontianak" };
+  const B = { key: "B", label: "BD/Seminar", npm: "E2E0002", prodi: 9, kaprodi: kaprodiBd, jenisSk: "SEMINAR_BISNIS_DIGITAL", kode: "Skep-BD701", seminar: true, judul: "Analisis Strategi Pemasaran Digital melalui Media Sosial terhadap Keputusan Pembelian Konsumen pada UMKM Kuliner di Kota Pontianak" };
   A.uid = await createStudent({ npm: A.npm, nama: "E2E Mahasiswa Skripsi", prodiId: 7, tahap: "SKRIPSI", sks: 143 });
   B.uid = await createStudent({ npm: B.npm, nama: "E2E Mahasiswa Seminar", prodiId: 9, tahap: "SEMINAR_BISNIS_DIGITAL", sks: 130 });
   for (const S of [A, B]) {
@@ -544,7 +567,7 @@ async function run() {
     const badResub = await api("PATCH", `/outlines/${S.outlineId}`, S.token, { fileOutline: { a: 1 }, fileOutlineName: "y.pdf" });
     expectRes("student resubmit with non-string file -> 400 (nothing stored)", badResub, 400);
     const subsBefore = await count(`SELECT COUNT(*) n FROM outline_submissions WHERE outline_id = ?`, [S.outlineId]);
-    expectRes("student resubmit with file -> 200", await api("PATCH", `/outlines/${S.outlineId}`, S.token, { judul: `Judul E2E ${S.key} revisi`, fileOutline: PDF_B64, fileOutlineName: "y.pdf" }), 200);
+    expectRes("student resubmit with file -> 200", await api("PATCH", `/outlines/${S.outlineId}`, S.token, { judul: S.judul, fileOutline: PDF_B64, fileOutlineName: "y.pdf" }), 200);
     check("outline: new submission version stored, status SUBMITTED",
       (await count(`SELECT COUNT(*) n FROM outline_submissions WHERE outline_id = ?`, [S.outlineId])) === subsBefore + 1 &&
         (await one(`SELECT status FROM outline WHERE id = ?`, [S.outlineId])).status === "SUBMITTED");
@@ -799,6 +822,8 @@ async function run() {
     check("second VERIFY changed nothing", after2.files === before2.files && after2.sk.nomor_surat === before2.sk.nomor_surat && after2.skripsi === 1, { before2, after2 });
     console.log("  (note: no PDF text extractor in node_modules, SK text content is not inspected)");
   }
+
+  if (process.env.E2E_PDF_DIR) await savePdfs([A, B], process.env.E2E_PDF_DIR);
 
   // ---------- concurrency smoke ----------
   section("concurrency smoke (connection pool, limit 3)");
