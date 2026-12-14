@@ -12,6 +12,7 @@ const { hasSignature, signatureExistsSql, signatureReader } = require(ROOT + "/s
 const { collectDocumentProblems, earlyWarnings } = require(ROOT + "/src/utils/documentChecks");
 const { formulirEarlyWarnings, loadFormulirInputs } = require(ROOT + "/src/services/disposisiFormulir.service");
 const { loadHalamanChecks } = require(ROOT + "/src/services/skPenulisan.service");
+const { getDataReadiness } = require(ROOT + "/src/services/dataReadiness.service");
 
 const PORT = Number(process.env.E2E_PORT ?? 3101);
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -328,9 +329,16 @@ async function run() {
 
   // Break one thing, see exactly that warning on every page in `reads`, see the real step (`act`) refuse
   // for the same reason with nothing written, put it back, see the warning gone.
-  async function warnsThenBlocks(name, { breakIt, reads, sig = "", fields = "", act, status = 400, message, untouched }) {
+  async function warnsThenBlocks(name, { breakIt, reads, sig = "", fields = "", act, status = 400, message, untouched, adminCheck }) {
     const undo = await breakIt();
     try {
+      // Setup data must also show on the Admin "Cek kelengkapan data" page.
+      if (adminCheck) {
+        const { fakultas } = await getDataReadiness();
+        const scopes = fakultas.flatMap((f) => [{ key: `fakultas ${f.id}`, problems: f.problems }, ...f.prodi.map((p) => ({ key: `prodi ${p.id}`, problems: p.problems }))]);
+        const found = scopes.find((x) => x.key === adminCheck.scope)?.problems.map((x) => x.code) ?? [];
+        check(`${name}: reported on the Admin data check`, found.includes(adminCheck.code), found);
+      }
       for (const [who, read] of reads) {
         const res = await read();
         const w = warningsOf(res);
@@ -394,7 +402,7 @@ async function run() {
     check(`${p}: the student's own read carries no warnings`, own.status === 200 && own.data.missingSignatures === undefined, own.status);
 
     await warnsThenBlocks(`${p}, student signature`, { ...base, breakIt: problem.mahasiswaTtd(S), sig: "Mahasiswa:MAHASISWA", message: /tanda tangan.*Mahasiswa/ });
-    await warnsThenBlocks(`${p}, Kaprodi signature`, { ...base, breakIt: problem.kaprodiTtdDenganAkun(S), sig: "Kaprodi:KAPRODI", message: /tanda tangan.*Kaprodi \(E2E Staf Tanpa TTD\)/ });
+    await warnsThenBlocks(`${p}, Kaprodi signature`, { ...base, breakIt: problem.kaprodiTtdDenganAkun(S), adminCheck: { scope: `prodi ${S.prodi}`, code: "NAMA_TIDAK_COCOK" }, sig: "Kaprodi:KAPRODI", message: /tanda tangan.*Kaprodi \(E2E Staf Tanpa TTD\)/ });
     await warnsThenBlocks(`${p}, inactive student`, { ...base, breakIt: problem.mahasiswaTidakAktif(S), sig: "Mahasiswa:MAHASISWA_TIDAK_AKTIF", status: 409, message: /tidak aktif/ });
     await warnsThenBlocks(`${p}, empty No HP`, { ...base, breakIt: () => setCol("pengajuan_disposisi_pembimbing", "no_hp", S.disp.id, null), fields: "No HP:MAHASISWA", message: /data berikut kosong: No HP\./ });
     if (S.seminar) {
@@ -478,12 +486,12 @@ async function run() {
     const clean = warningsOf(await reads[0][1]());
     check(`${p}: complete data -> no warning`, isEmpty(clean), clean);
 
-    await warnsThenBlocks(`${p}, Dekan signature`, { ...base, breakIt: () => setCol("fakultas", "dekan_staff_usr_id", fakultasId, NO_SIG_STAFF), sig: "Dekan:DEKAN", message: /tanda tangan.*Dekan \(E2E Staf Tanpa TTD\)/ });
+    await warnsThenBlocks(`${p}, Dekan signature`, { ...base, breakIt: () => setCol("fakultas", "dekan_staff_usr_id", fakultasId, NO_SIG_STAFF), adminCheck: { scope: `fakultas ${fakultasId}`, code: "NAMA_TIDAK_COCOK" }, sig: "Dekan:DEKAN", message: /tanda tangan.*Dekan \(E2E Staf Tanpa TTD\)/ });
     await warnsThenBlocks(`${p}, Kaprodi signature`, { ...base, breakIt: problem.kaprodiTtd(S), sig: "Kaprodi:KAPRODI", message: /tanda tangan.*Kaprodi/ });
     await warnsThenBlocks(`${p}, student signature`, { ...base, breakIt: problem.mahasiswaTtd(S), sig: "Mahasiswa:MAHASISWA", message: /tanda tangan.*Mahasiswa/ });
     await warnsThenBlocks(`${p}, inactive student (shown once)`, { ...base, breakIt: problem.mahasiswaTidakAktif(S), sig: "Mahasiswa:MAHASISWA_TIDAK_AKTIF", status: 409, message: /tidak aktif/ });
-    await warnsThenBlocks(`${p}, empty kode prodi`, { ...base, breakIt: () => setCol("program_studi", "kode", S.prodi, ""), fields: "Kode program studi:ADMIN", message: S.seminar ? /SK Penunjukan Pembimbing Seminar Bisnis Digital.*Kode program studi/ : /SK Penunjukan Pembimbing belum.*Kode program studi/ });
-    await warnsThenBlocks(`${p}, no Dekan`, { ...base, breakIt: () => setCol("fakultas", "dekan_staff_usr_id", fakultasId, null), fields: "Dekan fakultas:ADMIN", message: "Dekan belum dikonfigurasi untuk fakultas ini" });
+    await warnsThenBlocks(`${p}, empty kode prodi`, { ...base, breakIt: () => setCol("program_studi", "kode", S.prodi, ""), adminCheck: { scope: `prodi ${S.prodi}`, code: "DATA_PRODI_KOSONG" }, fields: "Kode program studi:ADMIN", message: S.seminar ? /SK Penunjukan Pembimbing Seminar Bisnis Digital.*Kode program studi/ : /SK Penunjukan Pembimbing belum.*Kode program studi/ });
+    await warnsThenBlocks(`${p}, no Dekan`, { ...base, breakIt: () => setCol("fakultas", "dekan_staff_usr_id", fakultasId, null), adminCheck: { scope: `fakultas ${fakultasId}`, code: "DEKAN_BELUM_ADA" }, fields: "Dekan fakultas:ADMIN", message: "Dekan belum dikonfigurasi untuk fakultas ini" });
     if (!S.seminar) {
       await warnsThenBlocks(`${p}, empty nama perusahaan (two letters, listed once)`, { ...base, breakIt: () => setCol("pengajuan_disposisi_pembimbing", "nama_perusahaan", S.disp.id, ""), fields: "Nama perusahaan:ADMIN", message: /Surat Keterangan.*Nama perusahaan/ });
     }

@@ -59,6 +59,9 @@ app.use("/sidang-submission-periods", sidangSubmissionPeriodRoutes);
 const skNomorAwalRoutes = require("./routes/skNomorAwal.routes");
 app.use("/sk-nomor-awal", skNomorAwalRoutes);
 
+const dataReadinessRoutes = require("./routes/dataReadiness.routes");
+app.use("/kelengkapan-data", dataReadinessRoutes);
+
 const skPenelitianRoutes = require("./routes/skPenelitian.routes");
 app.use("/", skPenelitianRoutes);
 

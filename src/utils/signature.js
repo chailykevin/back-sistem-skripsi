@@ -67,6 +67,22 @@ async function getStaffSignature(queryable, staffUsrId) {
   return rows[0]?.signature_image ?? null;
 }
 
+// Why getStaffSignature finds nothing for a staff account: every active dosen whose name matches once
+// spaces and punctuation are ignored, with same_name = 1 for the ones it would really pair. Only a
+// near match means the name has to be corrected in SIMIKO; saving a signature would not help.
+async function findStaffDosen(queryable, staffUsrId) {
+  const lettersOnly = (column) => `REGEXP_REPLACE(LOWER(${column}), '[[:space:][:punct:]]+', '')`;
+  const [rows] = await queryable.query(
+    `SELECT d.dsnId AS nidn, d.dsnNama AS nama, d.dsnEmail AS email,
+            ${normalizedName("d.dsnNama")} = ${normalizedName("u.usrNama")} AS same_name
+     FROM widya_miko.c_useradm u
+     JOIN widya_miko.m_dosen d ON ${lettersOnly("d.dsnNama")} = ${lettersOnly("u.usrNama")} AND d.del = '0'
+     WHERE u.usrId = ?`,
+    [staffUsrId],
+  );
+  return rows;
+}
+
 // Dosen (pembimbing/penguji) signatures live in SIMIKO and are keyed by NIDN.
 async function getDosenSignature(queryable, nidn) {
   if (!nidn) return null;
@@ -241,6 +257,7 @@ module.exports = {
   hasSignature,
   assertSignatures,
   getStaffSignature,
+  findStaffDosen,
   getDosenSignature,
   getUserSignature,
   getMahasiswaSignature,
