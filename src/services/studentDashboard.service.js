@@ -425,8 +425,8 @@ async function dosenNames(nidns) {
   return new Map(rows.map((r) => [r.nidn, r.nama]));
 }
 
-async function findWindow(table, jenis, now) {
-  const [[row]] = await db.query(
+async function findWindow(table, jenis, now, queryable = db) {
+  const [[row]] = await queryable.query(
     `SELECT open_at, close_at FROM ${table}
      WHERE close_at >= CURRENT_TIMESTAMP ${jenis ? "AND jenis = ?" : ""}
      ORDER BY open_at ASC LIMIT 1`,

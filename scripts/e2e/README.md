@@ -64,3 +64,15 @@ Created by the script (SQL, app schema): mahasiswa `E2E0001` (INF, `SKRIPSI`, "A
 8. Whole-run checks: no 500 (stderr of any 500 is printed), 500 body is the generic message with its `(Kode: XXXXXX)` matching `errorCode`, no English-looking message.
 
 Not covered: the text printed on the generated PDFs (no PDF text library installed), the preview race that happens *during* rendering (only the stale-before-VERIFY case can be simulated without hooks), a duplicate dosen name through the API, `GET` list endpoints.
+
+# E2E: Admin "Cek Kelengkapan Data"
+
+`data-readiness.e2e.js` tests `GET /kelengkapan-data`. **No backup or restore needed:** each case breaks data inside a transaction that is rolled back, and `widya_miko` is never written (a SIMIKO case missing from the dev data is faked in the query wrapper). Takes about a minute.
+
+```bash
+node scripts/e2e/data-readiness.e2e.js
+```
+
+Covers: access (401, 403 per role), no signature content in the response, the verdict on every Kaprodi/Dekan compared with `getStaffSignature`, SK period open/scheduled/over, no Sekretariat or students, missing fakultas/prodi data, Kaprodi missing/inactive/unknown to SIMIKO/duplicate name, pembimbing without a usable signature or account and fewer than two, students in the flow without a signature or an active account, and Bisnis Digital without a tahap. Needs INF with two ready pembimbing.
+
+`outline-sk.e2e.js` also checks that the page reports the problem in every setup case where the real step blocks (Kaprodi, Dekan, kode prodi).
