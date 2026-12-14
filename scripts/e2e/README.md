@@ -46,6 +46,10 @@ node scripts/e2e/snapshot.js restore sistem-skripsi-wd-local-bak-YYYYMMDD-outlin
 node scripts/e2e/snapshot.js verify  sistem-skripsi-wd-local-bak-YYYYMMDD-outline-sk
 ```
 
+To leave the dev DB alone (e.g. while the app is in use), run it against a copy instead and drop the copy afterwards: `node scripts/e2e/snapshot.js backup <copy>`, then `DB_NAME=<copy> node scripts/e2e/outline-sk.e2e.js`. The copy has no foreign keys.
+
+`E2E_PDF_DIR=<folder>` also saves every PDF the run generated, one subfolder per student, to check them by eye.
+
 Exit code 1 on any failure. Restore between runs: the script aborts if `E2E0001`/`E2E0002` already have outlines. Takes about 3 minutes (every document render launches Chromium).
 
 ## Fixtures

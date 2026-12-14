@@ -105,6 +105,10 @@ h1 {
 .legal-row.continuation {
   margin-top: 0;
 }
+/* inline-block keeps the gap after the number fixed; justified lines would stretch its spaces. */
+.legal-number {
+  display: inline-block;
+}
 .decision {
   margin-top: 4mm;
   font-size: 11pt;
