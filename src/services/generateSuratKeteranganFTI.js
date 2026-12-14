@@ -14,7 +14,7 @@ function renderTemplate(template, data) {
   };
   return Object.entries(values).reduce(
     (html, [placeholder, value]) =>
-      html.replaceAll(placeholder, escapeHtml(value)),
+      html.replaceAll(placeholder, () => escapeHtml(value)),
     template,
   );
 }

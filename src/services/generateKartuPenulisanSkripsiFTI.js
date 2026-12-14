@@ -83,19 +83,19 @@ async function renderTemplate(template, data) {
   };
   const html = Object.entries(values).reduce(
     (result, [placeholder, value]) =>
-      result.replaceAll(placeholder, escapeHtml(value)),
+      result.replaceAll(placeholder, () => escapeHtml(value)),
     template,
   );
   return html
     .replace("{{signaturePembimbingPertama}}", signaturePembimbingPertama)
     .replace("{{signaturePembimbingKedua}}", signaturePembimbingKedua)
     .replace("{{signatureKetuaProgramStudi}}", signatureKetuaProgramStudi)
-    .replace("{{barisTanggalSelesai}}", renderTanggalSelesaiRows(data))
+    .replace("{{barisTanggalSelesai}}", () => renderTanggalSelesaiRows(data))
     .replace(
       "{{studentDetailsClass}}",
       data.tanggalSelesaiMenulisProposal === undefined ? "" : "with-proposal",
     )
-    .replace("{{catatanKonsultasiRows}}", consultationRows);
+    .replace("{{catatanKonsultasiRows}}", () => consultationRows);
 }
 
 async function generateKartuPenulisanSkripsiFTI(data) {

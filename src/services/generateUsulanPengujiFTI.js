@@ -56,16 +56,16 @@ async function renderTemplate(template, data) {
 
   return Object.entries(values)
     .reduce(
-      (html, [placeholder, value]) => html.replaceAll(placeholder, escapeHtml(value)),
+      (html, [placeholder, value]) => html.replaceAll(placeholder, () => escapeHtml(value)),
       template,
     )
     .replace(
       "{{pengujiUtamaRows}}",
-      renderRows(utama, utamaNomor),
+      () => renderRows(utama, utamaNomor),
     )
     .replace(
       "{{pengujiKeduaRows}}",
-      renderRows(kedua, keduaNomor),
+      () => renderRows(kedua, keduaNomor),
     )
     .replace("{{signatureKetuaProgramStudi}}", signatureKetuaProgramStudi)
     .replace("{{signatureMahasiswa}}", signatureMahasiswa)

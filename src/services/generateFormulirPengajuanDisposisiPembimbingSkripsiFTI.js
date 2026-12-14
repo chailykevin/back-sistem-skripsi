@@ -68,7 +68,7 @@ async function renderTemplate(template, data) {
     (result, [placeholder, value]) =>
       result.replaceAll(
         placeholder,
-        placeholder === "{{perluSuratPengantar}}" ? value : escapeHtml(value),
+        () => (placeholder === "{{perluSuratPengantar}}" ? value : escapeHtml(value)),
       ),
     template,
   );

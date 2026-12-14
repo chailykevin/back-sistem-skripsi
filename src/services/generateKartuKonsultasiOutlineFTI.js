@@ -63,14 +63,14 @@ async function renderTemplate(template, data) {
 
   const html = Object.entries(replacements).reduce(
     (html, [placeholder, value]) =>
-      html.replaceAll(placeholder, escapeHtml(value)),
+      html.replaceAll(placeholder, () => escapeHtml(value)),
     template,
   );
 
   return html
     .replace("{{signaturePembimbingPertama}}", firstSignature)
     .replace("{{signaturePembimbingKedua}}", secondSignature)
-    .replace("{{catatanKonsultasiRows}}", consultationRows);
+    .replace("{{catatanKonsultasiRows}}", () => consultationRows);
 }
 
 async function generateKartuKonsultasiOutlineFTI(data) {

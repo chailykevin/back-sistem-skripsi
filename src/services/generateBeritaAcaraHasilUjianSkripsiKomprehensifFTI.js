@@ -75,14 +75,14 @@ async function renderTemplate(template, data) {
   };
   const html = Object.entries(values).reduce(
     (result, [placeholder, value]) =>
-      result.replaceAll(placeholder, escapeHtml(value)),
+      result.replaceAll(placeholder, () => escapeHtml(value)),
     template,
   );
   return html
     .replace("{{hasilUjianOptions}}", renderResultOptions(data.hasilUjian))
     .replace(
       "{{catatanMajelisPenguji}}",
-      renderNotes(data.catatanMajelisPenguji),
+      () => renderNotes(data.catatanMajelisPenguji),
     )
     .replace("{{signatureKetua}}", signatureKetua)
     .replace("{{signatureSekretaris}}", signatureSekretaris)

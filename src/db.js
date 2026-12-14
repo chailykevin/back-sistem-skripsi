@@ -1,5 +1,9 @@
 const mysql = require("mysql2/promise");
 
+// One pool for the whole app. Each running copy of the backend opens its own, so copies x limit must
+// stay well under the MySQL server's max_connections.
+const CONNECTION_LIMIT = Math.max(1, Number.parseInt(process.env.DB_CONNECTION_LIMIT, 10) || 10);
+
 function createPool() {
   return mysql.createPool({
     host: process.env.DB_HOST,
@@ -8,8 +12,8 @@ function createPool() {
     password: process.env.DB_PASSWORD ?? "",
     database: process.env.DB_NAME,
     waitForConnections: true,
-    connectionLimit: 3,
-    maxIdle: 3,
+    connectionLimit: CONNECTION_LIMIT,
+    maxIdle: CONNECTION_LIMIT,
     idleTimeout: 5000,
     enableKeepAlive: true,
     keepAliveInitialDelay: 0,
