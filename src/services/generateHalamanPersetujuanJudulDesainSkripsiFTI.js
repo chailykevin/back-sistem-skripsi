@@ -57,6 +57,129 @@ function renderPyramidTitle(title) {
   return bestLines.map((line) => `<span>${escapeHtml(line)}</span>`).join("");
 }
 
+/**
+ * Runs in the browser page. When a line of renderPyramidTitle is wider than the page, lays the
+ * title out again in as few lines as it needs, longer lines first and no word alone if avoidable.
+ */
+function fitTitle() {
+  const heading = document.querySelector("h1");
+  const currentLines = heading.children.length
+    ? [...heading.children].map((line) => line.textContent)
+    : [heading.textContent.trim().replace(/\s+/g, " ")];
+  const maxWidth = heading.getBoundingClientRect().width;
+  // Measured as real page text: canvas widths differ slightly from what is printed.
+  const probe = heading.appendChild(document.createElement("span"));
+  probe.style.position = "absolute";
+  // Share of the page width; above 1 doesn't fit.
+  const measure = (text) => {
+    probe.textContent = text;
+    return probe.getBoundingClientRect().width / maxWidth;
+  };
+  const fits = currentLines.every((line) => measure(line) <= 1);
+  if (fits) {
+    probe.remove();
+    return;
+  }
+
+  // A word wider than the page is cut after "-" or "/", and what is still too wide in equal parts.
+  function breakWord(word) {
+    if (measure(word) <= 1) return [word];
+    return word.split(/(?<=[-/])/).flatMap((part) => {
+      const characters = Array.from(part);
+      let size = characters.length;
+      let cuts = [part];
+      for (let count = 2; size > 1 && cuts.some((cut) => measure(cut) > 1); count += 1) {
+        size = Math.ceil(characters.length / count);
+        cuts = [];
+        for (let i = 0; i < characters.length; i += size) {
+          cuts.push(characters.slice(i, i + size).join(""));
+        }
+      }
+      return cuts;
+    });
+  }
+  const pieces = currentLines
+    .join(" ")
+    .split(" ")
+    .flatMap((word) =>
+      breakWord(word).map((text, index) => ({ text, space: index ? "" : " " })),
+    );
+
+  // linesFrom[start]: every line that can begin at that piece, shortest first.
+  const linesFrom = pieces.map((_, start) => {
+    const lines = [];
+    let text = "";
+    for (let end = start; end < pieces.length; end += 1) {
+      text += (end > start ? pieces[end].space : "") + pieces[end].text;
+      const width = measure(text);
+      if (end > start && width > 1) break;
+      lines.push({ text, width, start, next: end + 1 });
+    }
+    return lines;
+  });
+
+  let lineCount = 0;
+  for (let start = 0; start < pieces.length; lineCount += 1) {
+    start = linesFrom[start].at(-1).next;
+  }
+  const averageWidth = measure(currentLines.join(" ")) / lineCount;
+
+  // Best way to lay out the pieces after `line`; memoized, so long titles stay fast.
+  const memo = new Map();
+  function bestAfter(line, linesLeft) {
+    if (line.next === pieces.length) {
+      return linesLeft === 0 ? { score: 0, lines: [] } : null;
+    }
+    if (linesLeft === 0) return null;
+    const key = `${line.start}-${line.next}-${linesLeft}`;
+    if (memo.has(key)) return memo.get(key);
+    let best = null;
+    for (const candidate of linesFrom[line.next]) {
+      const rest = bestAfter(candidate, linesLeft - 1);
+      if (!rest) continue;
+      const isAlone = candidate.next - candidate.start === 1;
+      const score =
+        rest.score +
+        (isAlone ? 1000 : 0) +
+        (candidate.width - averageWidth) ** 2 +
+        Math.max(0, candidate.width - line.width) ** 2 * 20;
+      if (!best || score < best.score) {
+        best = { score, lines: [candidate.text, ...rest.lines] };
+      }
+    }
+    memo.set(key, best);
+    return best;
+  }
+
+  const { lines } = bestAfter({ start: -1, next: 0, width: 1 }, lineCount);
+  heading.replaceChildren(
+    ...lines.map((line) => {
+      const span = document.createElement("span");
+      span.textContent = line;
+      return span;
+    }),
+  );
+}
+
+/** Runs in the browser page. Shrinks the gaps between sections when a long title needs the room. */
+function fitOnePage() {
+  const sheet = document.querySelector(".page");
+  const footer = document.querySelector("footer");
+  const style = getComputedStyle(sheet);
+  const limit =
+    parseFloat(style.minHeight) - parseFloat(style.paddingBottom) - 1;
+  const bottomAt = (gapScale) => {
+    sheet.style.setProperty("--gap-scale", gapScale);
+    return footer.getBoundingClientRect().bottom;
+  };
+  const fullBottom = bottomAt(1);
+  if (fullBottom <= limit) return;
+  const smallestBottom = bottomAt(0);
+  bottomAt(
+    Math.max(0, (limit - smallestBottom) / (fullBottom - smallestBottom)),
+  );
+}
+
 async function renderTemplate(template, data) {
   const [
     signatureMahasiswa,
@@ -116,6 +239,8 @@ async function generateHalamanPersetujuanJudulDesainSkripsiFTI(data) {
       waitUntil: "load",
     });
     await page.addStyleTag({ content: css });
+    await page.evaluate(fitTitle);
+    await page.evaluate(fitOnePage);
     return await page.pdf({
       preferCSSPageSize: true,
       printBackground: true,

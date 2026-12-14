@@ -16,6 +16,7 @@ body {
   font-size: 12pt;
 }
 .page {
+  --gap-scale: 1; /* lowered by fitOnePage() for very long titles */
   width: 210mm;
   min-height: 297mm;
   padding: 30mm 30mm 30mm 40mm;
@@ -29,9 +30,10 @@ h1 {
 }
 h1 span {
   display: block;
+  white-space: nowrap;
 }
 .design-title {
-  margin-top: 22mm;
+  margin-top: calc(22mm * var(--gap-scale));
   font-size: 14pt;
   font-weight: bold;
 }
@@ -52,7 +54,7 @@ h1 span {
   text-decoration: underline;
 }
 .student-approval {
-  margin-top: 4mm;
+  margin-top: calc(4mm * var(--gap-scale));
   font-size: 14pt;
   line-height: 1.15;
 }
@@ -60,10 +62,10 @@ h1 span {
   height: 8mm;
 }
 .supervisor-approval {
-  margin-top: 14mm;
+  margin-top: calc(14mm * var(--gap-scale));
 }
 .approval-label {
-  margin-bottom: 14mm;
+  margin-bottom: calc(14mm * var(--gap-scale));
 }
 .supervisor-grid {
   display: grid;
@@ -72,14 +74,14 @@ h1 span {
   line-height: 1.15;
 }
 .head-approval {
-  margin-top: 11mm;
+  margin-top: calc(11mm * var(--gap-scale));
   line-height: 1.15;
 }
 .head-approval .signature-space {
   margin-top: 2mm;
 }
 footer {
-  margin-top: 17mm;
+  margin-top: calc(17mm * var(--gap-scale));
   font-weight: bold;
   line-height: 1.15;
 }
