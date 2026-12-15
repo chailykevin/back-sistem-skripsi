@@ -2432,30 +2432,15 @@ exports.reviewStageByLecturer = async (req, res, next) => {
           "Pembimbing memberikan catatan revisi untuk outline Anda",
           "/student/outline-consultations",
         );
-      } else if (decisionStatus === "CONTINUE") {
-        if (studentUserId) {
-          await insertNotification(
-            conn,
-            studentUserId,
-            "OUTLINE_CONSULTATION_CONTINUE",
-            "Outline Anda dilanjutkan ke Pembimbing 1",
-            "/student/outline-consultations",
-          );
-        }
-        const [p1UserRows] = await conn.query(
-          `SELECT u.id FROM users u JOIN user_roles ur ON ur.user_id = u.id JOIN roles r ON r.id = ur.role_id
-           WHERE u.nidn = ? AND r.code = 'PEMBIMBING' LIMIT 1`,
-          [kartuInfo.pembimbing1_nidn],
+      } else if (decisionStatus === "CONTINUE" && studentUserId) {
+        // Pembimbing 1 is notified when the student uploads the file for them (submitMyOutline).
+        await insertNotification(
+          conn,
+          studentUserId,
+          "OUTLINE_CONSULTATION_CONTINUE",
+          "Outline Anda disetujui Pembimbing 2. Silakan unggah outline untuk Pembimbing 1.",
+          "/student/outline-consultations",
         );
-        if (p1UserRows[0]?.id) {
-          await insertNotification(
-            conn,
-            p1UserRows[0].id,
-            "OUTLINE_CONSULTATION_SUBMITTED",
-            `Outline mahasiswa ${namaMahasiswaForNotif} siap untuk direview`,
-            "/pembimbing/outline-consultations",
-          );
-        }
       } else if (decisionStatus === "ACCEPTED" && studentUserId) {
         await insertNotification(
           conn,

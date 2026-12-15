@@ -40,6 +40,7 @@ Required `.env` variables:
 - `PORT` (default `3001`)
 - `DB_HOST`
 - `DB_PORT` (default `3306`)
+- `DB_CONNECTION_LIMIT` (default `10`; per running copy of the backend)
 - `DB_USER`
 - `DB_PASSWORD` (optional, default empty string)
 - `DB_NAME`

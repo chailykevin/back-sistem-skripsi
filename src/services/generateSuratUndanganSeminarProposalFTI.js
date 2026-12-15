@@ -41,7 +41,7 @@ async function renderTemplate(template, data) {
   return Object.entries(values)
     .reduce(
       (result, [placeholder, value]) =>
-        result.replaceAll(placeholder, escapeHtml(value)),
+        result.replaceAll(placeholder, () => escapeHtml(value)),
       template,
     )
     .replace("{{signatureKetuaProgramStudi}}", signature);

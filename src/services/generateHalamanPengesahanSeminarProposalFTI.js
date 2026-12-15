@@ -35,7 +35,7 @@ async function renderTemplate(template, data) {
   };
   return Object.entries(values)
     .reduce(
-      (html, [token, value]) => html.replaceAll(token, escapeHtml(value)),
+      (html, [token, value]) => html.replaceAll(token, () => escapeHtml(value)),
       template,
     )
     .replace("{{signaturePembimbingUtama}}", utama)

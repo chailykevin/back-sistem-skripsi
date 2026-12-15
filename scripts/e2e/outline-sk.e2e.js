@@ -135,7 +135,7 @@ function expectRes(name, res, status, msg) {
 async function startServer() {
   const proc = spawn(process.execPath, ["src/simsi.js"], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(PORT), SMTP_HOST: "127.0.0.1", SMTP_PORT: "1", SMTP_SECURE: "false" },
+    env: { ...process.env, PORT: String(PORT), DB_CONNECTION_LIMIT: "3", SMTP_HOST: "127.0.0.1", SMTP_PORT: "1", SMTP_SECURE: "false" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let log = "";
@@ -676,10 +676,15 @@ async function run() {
     expectRes("P2 NEED_REVISION -> 200", await reviewConsult(t2, st2.id, { decisionStatus: "NEED_REVISION", catatanKartu: "Tambah tinjauan pustaka" }), 200);
     expectRes("P2 review again (nothing waiting) -> 409", await reviewConsult(t2, st2.id, { decisionStatus: "CONTINUE", catatanKartu: "ok" }), 409);
     expectRes("student resubmit after revision -> 201", await submitConsult(S), 201);
+    const p1Notified = () => count(`SELECT COUNT(*) n FROM notifications WHERE user_id = ? AND type = 'OUTLINE_CONSULTATION_SUBMITTED'`, [lec1]);
+    const p1Before = await p1Notified();
     expectRes("P2 CONTINUE -> 200", await reviewConsult(t2, st2.id, { decisionStatus: "CONTINUE", catatanKartu: "Lanjut ke Pembimbing 1" }), 200);
+    check("student told to upload for P1; P1 not notified while there is nothing to review",
+      (await one(`SELECT message m FROM notifications WHERE user_id = ? AND type = 'OUTLINE_CONSULTATION_CONTINUE'`, [S.uid]))?.m === "Outline Anda disetujui Pembimbing 2. Silakan unggah outline untuk Pembimbing 1." && (await p1Notified()) === p1Before);
     const st1 = await stageOf(S, "PEMBIMBING_1");
     check("P1 stage opened WAITING_SUBMISSION", st1?.st === "WAITING_SUBMISSION", st1);
     expectRes("student submit to P1 -> 201", await submitConsult(S), 201);
+    check("P1 notified once by that upload", (await p1Notified()) === p1Before + 1);
     const konsultasiReads = await konsultasiWarnings(S, st1, st2);
 
     if (S.key === "A") {

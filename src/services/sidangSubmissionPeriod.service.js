@@ -2,8 +2,9 @@ const db = require("../db");
 const { requireJenis } = require("./sidangScope.service");
 
 // Skripsi and Seminar Bisnis Digital each have their own windows; at most one per jenis is open.
-async function getOpenPeriod(jenis) {
-  const [rows] = await db.query(
+// Pass the transaction's connection when calling it inside one.
+async function getOpenPeriod(jenis, queryable = db) {
+  const [rows] = await queryable.query(
     `SELECT id, tahun_akademik, periode_akademik, open_at, close_at
      FROM sidang_submission_period
      WHERE jenis = ? AND CURRENT_TIMESTAMP >= open_at AND CURRENT_TIMESTAMP <= close_at

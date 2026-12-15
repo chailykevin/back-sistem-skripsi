@@ -23,7 +23,7 @@ async function renderTemplate(template, data) {
   };
   const html = Object.entries(values).reduce(
     (result, [placeholder, value]) =>
-      result.replaceAll(placeholder, escapeHtml(value)),
+      result.replaceAll(placeholder, () => escapeHtml(value)),
     template,
   );
   return html
