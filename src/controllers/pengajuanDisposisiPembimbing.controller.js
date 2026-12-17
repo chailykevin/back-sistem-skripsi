@@ -15,6 +15,7 @@ const { formulirEarlyWarnings } = require("../services/disposisiFormulir.service
 const { NO_PROBLEMS } = require("../utils/documentChecks");
 const { assertSignatures } = require("../utils/signature");
 const { BULAN_ROMAWI } = require("../utils/dates");
+const { lockProgramStudi } = require("../utils/locks");
 const { mimeFromFileName } = require("../utils/mime");
 const { UPLOAD_RULES, validateUpload } = require("../utils/upload");
 const {
@@ -29,9 +30,8 @@ const SEMINAR_NO_PEMBIMBING_MESSAGE =
 // Next sequence is MAX of the existing numbers for this prodi/month/year rather than a
 // COUNT by submitted_at: resubmit resets submitted_at, and toggling perlu_surat_pengantar
 // off clears a number, both of which made COUNT-based sequences collide.
-// Must run inside the caller's transaction: the prodi row lock (held until commit) serializes
-// concurrent submissions, and the MAX is a locking read so it sees numbers committed while we
-// waited — the same pattern as skNumber.service.js.
+// Must run inside the caller's transaction, after lockProgramStudi (held until commit), which
+// serializes concurrent submissions — the same pattern as skNumber.service.js.
 async function generateNomorSkSuratPengantar(conn, programStudiId) {
   const now = new Date();
   const year = now.getFullYear();
@@ -41,8 +41,7 @@ async function generateNomorSkSuratPengantar(conn, programStudiId) {
      FROM program_studi ps
      JOIN fakultas f ON f.id = ps.fakultas_id
      WHERE ps.id = ?
-     LIMIT 1
-     FOR UPDATE OF ps`,
+     LIMIT 1`,
     [programStudiId],
   );
   if (!programStudi?.ps_kode || !programStudi?.f_kode) {
@@ -57,8 +56,7 @@ async function generateNomorSkSuratPengantar(conn, programStudiId) {
     `SELECT COALESCE(MAX(CAST(SUBSTRING_INDEX(nomor_sk_surat_pengantar, '/', 1) AS UNSIGNED)), 0) AS maxSeq
      FROM pengajuan_disposisi_pembimbing
      WHERE program_studi_id = ?
-       AND nomor_sk_surat_pengantar LIKE ?
-     FOR SHARE`,
+       AND nomor_sk_surat_pengantar LIKE ?`,
     [programStudiId, `%${suffix}`],
   );
   return `${String(Number(maxSeq) + 1).padStart(3, "0")}${suffix}`;
@@ -309,6 +307,9 @@ exports.createPengajuanDisposisiPembimbing = async (req, res, next) => {
 
     await assertAttemptActive(conn, { outlineId });
 
+    // Also without a surat pengantar: the INSERT's foreign key waits for this row anyway, and by then it
+    // already holds locks that a student numbering their surat pengantar needs.
+    await lockProgramStudi(conn, programStudiId);
     const nomorSkSuratPengantar = perluSuratPengantar
       ? await generateNomorSkSuratPengantar(conn, programStudiId)
       : null;
@@ -978,7 +979,7 @@ exports.resubmit = async (req, res, next) => {
     }
 
     const [[ownRow]] = await db.query(
-      `SELECT outline_id FROM pengajuan_disposisi_pembimbing WHERE id = ? AND npm = ? LIMIT 1`,
+      `SELECT outline_id, program_studi_id FROM pengajuan_disposisi_pembimbing WHERE id = ? AND npm = ? LIMIT 1`,
       [id, npm],
     );
     if (ownRow) await assertNotEnded(db, { outlineId: ownRow.outline_id });
@@ -988,6 +989,8 @@ exports.resubmit = async (req, res, next) => {
     txStarted = true;
 
     if (ownRow) await assertAttemptActive(conn, { outlineId: ownRow.outline_id });
+    // Before this disposisi's row, the same order as create; a surat pengantar may need a number below.
+    if (ownRow && Boolean(perluSuratPengantar)) await lockProgramStudi(conn, ownRow.program_studi_id);
 
     const [rows] = await conn.query(
       `SELECT id, status, program_studi_id, pembimbing1_diajukan_nidn, pembimbing2_diajukan_nidn,

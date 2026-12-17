@@ -652,8 +652,10 @@ exports.review = async (req, res, next) => {
         ],
       );
 
+      // No FOR UPDATE: the outline is already locked, and locking a kartu that doesn't exist yet locks
+      // the gap another approval needs for its own kartu.
       const [kartuRows] = await conn.query(
-        `SELECT id FROM kartu_konsultasi_outline WHERE outline_id = ? LIMIT 1 FOR UPDATE`,
+        `SELECT id FROM kartu_konsultasi_outline WHERE outline_id = ? LIMIT 1`,
         [snap.outline_id],
       );
 

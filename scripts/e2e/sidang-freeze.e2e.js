@@ -342,7 +342,7 @@ async function run() {
     },
     {
       name: "forward (SK Penulisan Skripsi bridge)",
-      setup: (S) => insert("pengajuan_sk_skripsi_lanjutan", { skripsi_id: S.skripsiId, seminar_sidang_id: S.skripsiId, status: "WAITING_KAPRODI", judul_seminar: "Judul", judul_skripsi: "Judul" }),
+      setup: async (S) => insert("pengajuan_sk_skripsi_lanjutan", { skripsi_id: S.skripsiId, seminar_sidang_id: await sidang(S, "COMPLETED", "LULUS"), status: "WAITING_KAPRODI", judul_seminar: "Judul", judul_skripsi: "Judul" }),
       send: (S) => api("POST", `/sk-skripsi-lanjutan/${S.skripsiId}/forward`, kaprodiToken),
       status: 200,
       written: async (S) => {
