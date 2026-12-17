@@ -215,7 +215,7 @@ exports.getDetail = async (req, res, next) => {
 
 // POST /sk-skripsi-lanjutan/:skripsiId/forward — Kaprodi's only action.
 exports.forward = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (!req.user.hasRole("KAPRODI")) {
@@ -227,6 +227,7 @@ exports.forward = async (req, res, next) => {
     }
     const prodiIds = await getKaprodiUserProdiIds(req.user.id);
 
+    conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
@@ -305,7 +306,7 @@ exports.forward = async (req, res, next) => {
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    conn?.release();
   }
 };
 

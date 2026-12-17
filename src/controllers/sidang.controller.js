@@ -500,7 +500,7 @@ exports.startSidang = async (req, res, next) => {
 
 // POST /sidang/:skripsiId/notulen
 exports.submitNotulen = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     const skripsiId = Number(req.params.skripsiId);
@@ -519,8 +519,9 @@ exports.submitNotulen = async (req, res, next) => {
     if (!note) {
       return res.status(400).json({ ok: false, message: "note wajib diisi" });
     }
-    const jenis = await resolveJenis(conn, skripsiId);
+    const jenis = await resolveJenis(db, skripsiId);
 
+    conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
@@ -591,7 +592,7 @@ exports.submitNotulen = async (req, res, next) => {
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    conn?.release();
   }
 };
 
