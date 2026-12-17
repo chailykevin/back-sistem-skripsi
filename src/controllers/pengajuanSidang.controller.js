@@ -600,7 +600,7 @@ async function attachOpenSidangPeriodIfMissing(conn, sidang, openPeriod) {
 
   const period =
     openPeriod === undefined
-      ? await getSidangOpenPeriod(sidang.jenis)
+      ? await getSidangOpenPeriod(sidang.jenis, conn)
       : openPeriod;
   if (!period) return { attached: false, period: null };
 
@@ -623,7 +623,7 @@ function isSidangPeriodRequired(sidang, { firstSubmit = false } = {}) {
 }
 
 exports.initPengajuanSidang = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (req.user.userType !== "STUDENT") {
@@ -645,12 +645,12 @@ exports.initPengajuanSidang = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
-    await assertNotEnded(conn, { skripsiId });
+    await assertNotEnded(db, { skripsiId });
 
-    const jenis = await resolveJenis(conn, skripsiId);
+    const jenis = await resolveJenis(db, skripsiId);
 
     const skripsiRow = await getSkripsiReadyForSidang(
-      conn,
+      db,
       skripsiId,
       npm,
       jenis,
@@ -661,7 +661,7 @@ exports.initPengajuanSidang = async (req, res, next) => {
         .json({ ok: false, message: "Konsultasi skripsi belum selesai" });
     }
     const registrationBlock = await getSkripsiRegistrationBlock(
-      conn,
+      db,
       skripsiId,
       jenis,
     );
@@ -670,14 +670,14 @@ exports.initPengajuanSidang = async (req, res, next) => {
     }
 
     // Determine if this is an ujian ulang (re-exam) or original sidang
-    const latestSidang = await getLatestSidang(conn, skripsiId, jenis);
+    const latestSidang = await getLatestSidang(db, skripsiId, jenis);
     const isUjianUlang = !!(
       latestSidang && latestSidang.hasil_sidang === "TIDAK_LULUS"
     );
 
     if (isUjianUlang) {
       // Ujian ulang: prerequisite is the failed sidang's revisi_pasca_sidang completed
-      const [[revisiRow]] = await conn.query(
+      const [[revisiRow]] = await db.query(
         `SELECT id, is_completed FROM revisi_pasca_sidang WHERE sidang_id = ? LIMIT 1`,
         [latestSidang.id],
       );
@@ -688,12 +688,12 @@ exports.initPengajuanSidang = async (req, res, next) => {
       }
     } else {
       // Original flow: Kaprodi form must be VALID
-      const [[latestSidangForKaprodi]] = await conn.query(
+      const [[latestSidangForKaprodi]] = await db.query(
         `SELECT id FROM pengajuan_sidang WHERE skripsi_id = ? AND jenis = ? ORDER BY id DESC LIMIT 1`,
         [skripsiId, jenis],
       );
       const [[kaprodiRow]] = latestSidangForKaprodi
-        ? await conn.query(
+        ? await db.query(
             `SELECT id, status FROM pengajuan_sidang_kaprodi WHERE pengajuan_sidang_id = ? LIMIT 1`,
             [latestSidangForKaprodi.id],
           )
@@ -708,7 +708,7 @@ exports.initPengajuanSidang = async (req, res, next) => {
     // Block if there is already an active (non-terminal) pengajuan_sidang.
     // WAITING_FOR_DISPOSISI and WAITING_FOR_SURAT are in-progress, not terminal,
     // so they must also prevent creating a new row.
-    const [[activeRow]] = await conn.query(
+    const [[activeRow]] = await db.query(
       `SELECT id, status, submitted_at FROM pengajuan_sidang
        WHERE skripsi_id = ? AND jenis = ? AND status <> 'COMPLETED'
        ORDER BY
@@ -718,6 +718,7 @@ exports.initPengajuanSidang = async (req, res, next) => {
       [skripsiId, jenis],
     );
 
+    conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
@@ -750,7 +751,7 @@ exports.initPengajuanSidang = async (req, res, next) => {
       // Gate by period for original flow only (ujian ulang is exempt)
       let sidangPeriodId = null;
       if (!isUjianUlang) {
-        const openPeriod = await getSidangOpenPeriod(jenis);
+        const openPeriod = await getSidangOpenPeriod(jenis, conn);
         if (!openPeriod) {
           await conn.rollback();
           txStarted = false;
@@ -828,7 +829,7 @@ exports.initPengajuanSidang = async (req, res, next) => {
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    conn?.release();
   }
 };
 
@@ -1140,7 +1141,7 @@ exports.uploadFiles = async (req, res, next) => {
 };
 
 exports.submitPengajuanSidang = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (req.user.userType !== "STUDENT") {
@@ -1161,12 +1162,12 @@ exports.submitPengajuanSidang = async (req, res, next) => {
         .status(400)
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
-    if (!(await isSkripsiOwnedBy(conn, skripsiId, npm))) {
+    if (!(await isSkripsiOwnedBy(db, skripsiId, npm))) {
       return res.status(403).json({ ok: false, message: "Forbidden" });
     }
-    const jenis = await resolveJenis(conn, skripsiId);
+    const jenis = await resolveJenis(db, skripsiId);
     const registrationBlock = await getSkripsiRegistrationBlock(
-      conn,
+      db,
       skripsiId,
       jenis,
     );
@@ -1174,8 +1175,9 @@ exports.submitPengajuanSidang = async (req, res, next) => {
       return res.status(409).json({ ok: false, message: registrationBlock });
     }
 
-    await assertNotEnded(conn, { skripsiId });
+    await assertNotEnded(db, { skripsiId });
 
+    conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
@@ -1218,7 +1220,7 @@ exports.submitPengajuanSidang = async (req, res, next) => {
     // Gate original first submissions by period, and repair legacy/auto-created
     // drafts that predate an open period by assigning it once.
     if (isSidangPeriodRequired(sidang, { firstSubmit: true })) {
-      const openPeriod = await getSidangOpenPeriod(jenis);
+      const openPeriod = await getSidangOpenPeriod(jenis, conn);
       if (!openPeriod) {
         await conn.rollback();
         txStarted = false;
@@ -1300,7 +1302,7 @@ exports.submitPengajuanSidang = async (req, res, next) => {
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    conn?.release();
   }
 };
 
@@ -1708,7 +1710,7 @@ exports.listForSekretariat = async (req, res, next) => {
 // ─── Pengajuan Sidang Kaprodi ────────────────────────────────────────────────
 
 exports.initKaprodi = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (req.user.userType !== "STUDENT") {
@@ -1730,17 +1732,17 @@ exports.initKaprodi = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
-    await assertNotEnded(conn, { skripsiId });
+    await assertNotEnded(db, { skripsiId });
 
-    const jenis = await resolveJenis(conn, skripsiId);
+    const jenis = await resolveJenis(db, skripsiId);
 
-    if (!(await getSkripsiReadyForSidang(conn, skripsiId, npm, jenis))) {
+    if (!(await getSkripsiReadyForSidang(db, skripsiId, npm, jenis))) {
       return res
         .status(400)
         .json({ ok: false, message: "Konsultasi skripsi belum selesai" });
     }
     const registrationBlock = await getSkripsiRegistrationBlock(
-      conn,
+      db,
       skripsiId,
       jenis,
     );
@@ -1749,7 +1751,7 @@ exports.initKaprodi = async (req, res, next) => {
     }
 
     // Find the current active pengajuan_sidang for this student
-    let [[activeSidang]] = await conn.query(
+    let [[activeSidang]] = await db.query(
       `SELECT id, ujian_ke, status FROM pengajuan_sidang
        WHERE skripsi_id = ? AND jenis = ? AND status <> 'COMPLETED'
        ORDER BY id DESC LIMIT 1`,
@@ -1758,7 +1760,7 @@ exports.initKaprodi = async (req, res, next) => {
 
     // Check if a kaprodi row already exists for this specific pengajuan_sidang
     if (activeSidang) {
-      const [[existingForSidang]] = await conn.query(
+      const [[existingForSidang]] = await db.query(
         `SELECT id FROM pengajuan_sidang_kaprodi WHERE pengajuan_sidang_id = ? LIMIT 1`,
         [activeSidang.id],
       );
@@ -1766,6 +1768,7 @@ exports.initKaprodi = async (req, res, next) => {
         // Rows auto-created by konsultasi skripsi completion before system files were
         // attached there never got them, since this early return skipped the attach below.
         if (activeSidang.ujian_ke === 1 && activeSidang.status === "DRAFT") {
+          conn = await db.getConnection();
           await conn.beginTransaction();
           txStarted = true;
           await assertAttemptActive(conn, { skripsiId });
@@ -1785,12 +1788,12 @@ exports.initKaprodi = async (req, res, next) => {
     // completed one does with a linked kaprodi row), return the existing kaprodi id
     // instead of creating a spurious new DRAFT pengajuan_sidang.
     if (!activeSidang) {
-      const [[completedSidang]] = await conn.query(
+      const [[completedSidang]] = await db.query(
         `SELECT id FROM pengajuan_sidang WHERE skripsi_id = ? AND jenis = ? AND status = 'COMPLETED' ORDER BY id DESC LIMIT 1`,
         [skripsiId, jenis],
       );
       if (completedSidang) {
-        const [[existingKaprodi]] = await conn.query(
+        const [[existingKaprodi]] = await db.query(
           `SELECT id FROM pengajuan_sidang_kaprodi WHERE pengajuan_sidang_id = ? LIMIT 1`,
           [completedSidang.id],
         );
@@ -1808,7 +1811,7 @@ exports.initKaprodi = async (req, res, next) => {
     // revisi has already created the ujian ulang draft, so this is 1).
     const ujianKe = activeSidang
       ? Number(activeSidang.ujian_ke)
-      : (await countSidang(conn, skripsiId, jenis)) + 1;
+      : (await countSidang(db, skripsiId, jenis)) + 1;
     const isUjianUlang = ujianKe > 1;
 
     // Gate by period for original flow only (ujian ulang is exempt)
@@ -1823,6 +1826,7 @@ exports.initKaprodi = async (req, res, next) => {
       }
     }
 
+    conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
@@ -1861,7 +1865,7 @@ exports.initKaprodi = async (req, res, next) => {
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    conn?.release();
   }
 };
 
@@ -2641,7 +2645,7 @@ exports.submitKaprodi = async (req, res, next) => {
 };
 
 exports.reviewFileKaprodi = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (!req.user.hasRole("KAPRODI")) {
@@ -2680,6 +2684,7 @@ exports.reviewFileKaprodi = async (req, res, next) => {
     const kaprodiProgramStudiIds = await getKaprodiProgramStudiIds(staffUsrId);
     const sidang = await getActiveSidang(db, skripsiId);
 
+    conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
@@ -2761,12 +2766,12 @@ exports.reviewFileKaprodi = async (req, res, next) => {
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    conn?.release();
   }
 };
 
 exports.reviewKaprodi = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (!req.user.hasRole("KAPRODI")) {
@@ -2807,6 +2812,7 @@ exports.reviewKaprodi = async (req, res, next) => {
     const kaprodiProgramStudiIds = await getKaprodiProgramStudiIds(staffUsrId);
     const activeSidangForReview = await getActiveSidang(db, skripsiId);
 
+    conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
@@ -2970,7 +2976,7 @@ exports.reviewKaprodi = async (req, res, next) => {
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    conn?.release();
   }
 };
 

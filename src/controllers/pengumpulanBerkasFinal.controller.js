@@ -358,7 +358,7 @@ async function canAccessPengumpulan(req, ctx) {
 
 // POST /pengumpulan-berkas-final/:skripsiId/init
 exports.initPengumpulan = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     const skripsiId = Number(req.params.skripsiId);
@@ -368,6 +368,7 @@ exports.initPengumpulan = async (req, res, next) => {
     const npm = await getStudentNpm(req.user.id);
     if (!npm) return res.status(403).json({ ok: false, message: "Forbidden" });
 
+    conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
@@ -450,7 +451,7 @@ exports.initPengumpulan = async (req, res, next) => {
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    conn?.release();
   }
 };
 
