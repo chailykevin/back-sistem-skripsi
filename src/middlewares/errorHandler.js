@@ -2,6 +2,7 @@ const crypto = require("crypto");
 const { CustomError } = require("../errors/customError");
 
 const GENERIC_MESSAGE = "Terjadi kesalahan pada server. Silakan coba lagi atau hubungi admin.";
+const BUSY_MESSAGE = "Server sedang sibuk. Silakan coba lagi.";
 // No 0/O or 1/I, so a code read out over the phone can't be misheard.
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -38,6 +39,16 @@ module.exports = (err, req, res, next) => {
     console.error(err);
     if (res.headersSent) return next(err);
     return res.status(err.statusCode).json(err.errorData);
+  }
+
+  // Recognised by its code: mysql2 doesn't pass a statusCode on from a failed query.
+  if (err?.code === "DB_ACQUIRE_TIMEOUT") {
+    console.error(
+      `[db busy] ${new Date().toISOString()} ${req.method} ${req.originalUrl} user=${req.user?.id ?? "-"}`,
+      err,
+    );
+    if (res.headersSent) return next(err);
+    return res.status(503).json({ ok: false, message: BUSY_MESSAGE });
   }
 
   const status = Number(err?.statusCode);

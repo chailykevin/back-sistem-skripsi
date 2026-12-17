@@ -1,6 +1,7 @@
 // E2E test for the server freeze in Pengajuan Sidang, Sidang, Berkas Final and the SK Penulisan Skripsi bridge: an action that holds one DB
 // connection while it asks the pool for another makes the whole backend hang as soon as enough people do it
 // at the same moment. For each action, six people send it at once to a backend with three connections.
+// Also tests the 10 second limit on waiting for a connection (src/db.js).
 // Runs ONLY against a copy of the dev DB (it refuses the DB_NAME of .env). See README.md.
 //   node scripts/e2e/snapshot.js backup <copy with "e2e" in its name>
 //   DB_NAME=<copy> node scripts/e2e/sidang-freeze.e2e.js
@@ -361,7 +362,8 @@ async function run() {
     const t0 = Date.now();
     const res = await Promise.all(students.map((S) => a.send(S)));
     const ms = Date.now() - t0;
-    const answered = res.filter((r) => r.status !== 0).length;
+    // 503: nobody got a connection within the time limit of src/db.js, which is what a freeze looks like with it.
+    const answered = res.filter((r) => r.status !== 0 && r.status !== 503).length;
     const deadlocks = (serverLog().slice(logStart).match(/code: 'ER_LOCK_DEADLOCK'/g) ?? []).length;
     if (a.mayDeadlock && deadlocks && res.filter((r) => r.status === 500).length === deadlocks) {
       console.log(`  KNOWN BUG ${deadlocks} of ${PEOPLE} refused by a MySQL deadlock (500), sent again one by one`);
@@ -381,4 +383,48 @@ async function run() {
     for (const S of students) if (!(await a.written(S))) wrong.push(S.npm);
     check(`${a.name}: done for all ${PEOPLE}`, wrong.length === 0, { wrong, log: serverLog().slice(-600) });
   }
+
+  // ---------- the time limit on waiting for a connection (src/db.js) ----------
+  // Three forwards wait for outlines this test has locked, so they hold all three connections of the backend.
+  section("all connections busy: the others get a 503 after 10 s");
+  for (const S of students) {
+    await reset(S);
+    await actions.at(-1).setup(S);
+  }
+  const blocked = students.slice(0, 3);
+  await api("GET", "/skripsi/me", otherUser.token);
+  const lock = await pool.getConnection();
+  try {
+    await lock.beginTransaction();
+    await lock.query(`SELECT o.id FROM outline o JOIN skripsi s ON s.outline_id = o.id WHERE s.id IN (?) FOR UPDATE OF o`, [blocked.map((S) => S.skripsiId)]);
+    const holding = Promise.all(blocked.map((S) => actions.at(-1).send(S)));
+    await new Promise((r) => setTimeout(r, 1000));
+    const logStart = serverLog().length;
+    const t0 = Date.now();
+    const busy = await Promise.all([1, 2, 3].map(() => api("GET", "/skripsi/me", otherUser.token)));
+    const ms = Date.now() - t0;
+    check("three other requests: 503 with the message", busy.every((r) => r.status === 503 && r.message === "Server sedang sibuk. Silakan coba lagi."), busy.map((r) => [r.status, r.message]));
+    check("after about 10 s", ms >= 9500 && ms < 13000, `${ms} ms`);
+    check("the server log names the action and the user", (serverLog().slice(logStart).match(new RegExp(`\\[db busy\\] \\S+ GET /skripsi/me user=${otherUser.uid}\\b`, "g")) ?? []).length === 3, serverLog().slice(logStart, logStart + 600));
+    await lock.commit();
+    const held = await holding;
+    check("the three that had a connection still finish", held.every((r) => r.status === 200), held.map((r) => [r.status, r.message]));
+  } finally {
+    await lock.rollback();
+    lock.release();
+  }
+  const again = await Promise.all(Array.from({ length: 9 }, () => api("GET", "/skripsi/me", otherUser.token)));
+  check("no connection got lost: nine requests at once work afterwards", again.every((r) => r.status === 200), again.map((r) => [r.status, r.message]));
+
+  // The pool itself, with one connection, as the old freeze used it: hold one and ask for another.
+  section("holding the only connection and asking for another");
+  process.env.DB_CONNECTION_LIMIT = "1";
+  const db = require(ROOT + "/src/db");
+  const held = await db.getConnection();
+  const codes = await Promise.all([db.getConnection(), db.query("SELECT 1")].map((p) => p.then(() => "got one", (err) => err.code)));
+  check("getConnection() and query() both give up", codes.every((c) => c === "DB_ACQUIRE_TIMEOUT"), codes);
+  held.release();
+  const [[row]] = await db.query("SELECT 1 AS n");
+  check("the pool works again once it is released", row.n === 1);
+  await db.end();
 }

@@ -119,7 +119,7 @@ Not covered: Bab 4-5 of a Bisnis Digital student (needs the Seminar first), a ti
 
 # E2E: server freeze in Pengajuan Sidang, Sidang, Berkas Final
 
-`sidang-freeze.e2e.js` tests one thing: an action that holds a database connection while it asks the pool for another freezes the whole backend once enough people do it at the same moment. The backend is started with `DB_CONNECTION_LIMIT=3`, and for each action six people send it at once. **It only runs on a copy of the dev DB**, like `konsultasi-skripsi.e2e.js`. `widya_miko` is never written (checksum compared at the end).
+`sidang-freeze.e2e.js` is about one problem: an action that holds a database connection while it asks the pool for another freezes the whole backend once enough people do it at the same moment. The backend is started with `DB_CONNECTION_LIMIT=3`, and for each action six people send it at once. **It only runs on a copy of the dev DB**, like `konsultasi-skripsi.e2e.js`. `widya_miko` is never written (checksum compared at the end).
 
 ```bash
 # 1. copy the dev DB
@@ -130,7 +130,7 @@ DB_NAME=sistem-skripsi-wd-local-e2e-freeze node scripts/e2e/sidang-freeze.e2e.js
 DROP DATABASE `sistem-skripsi-wd-local-e2e-freeze`;
 ```
 
-Use a fresh copy for every run. Takes a few seconds; an action that freezes adds about 30 seconds and a backend restart, so the next one is still tested. The summary at the end says per action whether it freezes.
+Use a fresh copy for every run. Takes about half a minute; an action that freezes adds at least 10 seconds and a backend restart, so the next one is still tested. The summary at the end says per action whether it freezes.
 
 ## Fixtures
 
@@ -143,6 +143,8 @@ Created with SQL: INF students `E2E0021` to `E2E0026` with Konsultasi Skripsi fi
 1. All six are answered within 20 seconds, with success. Each request has its own student, so it goes through every lookup instead of stopping at an early refusal.
 2. Another user can still use the app afterwards.
 3. The rows are written for all six students.
+
+Then the 10 second limit on waiting for a connection (`src/db.js`). The test locks three outlines, so three requests hold all the connections: other requests get a 503 after 10 seconds, the server log names the action and the user, the three still finish once the lock is gone, and no connection is lost. Because of this limit a freeze shows up as 503s, which the summary counts as `FREEZES`.
 
 `KNOWN BUG` in the output is something else: MySQL can refuse one of two students whose brand-new pengajuan gets its system files at the same moment (`ER_LOCK_DEADLOCK`, a 500). Those requests are sent again one by one. Remove `mayDeadlock` from the test once that is fixed.
 
