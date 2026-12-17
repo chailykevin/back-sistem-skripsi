@@ -46,7 +46,7 @@ node scripts/e2e/snapshot.js restore sistem-skripsi-wd-local-bak-YYYYMMDD-outlin
 node scripts/e2e/snapshot.js verify  sistem-skripsi-wd-local-bak-YYYYMMDD-outline-sk
 ```
 
-To leave the dev DB alone (e.g. while the app is in use), run it against a copy instead and drop the copy afterwards: `node scripts/e2e/snapshot.js backup <copy>`, then `DB_NAME=<copy> node scripts/e2e/outline-sk.e2e.js`. The copy has no foreign keys.
+To leave the dev DB alone (e.g. while the app is in use), run it against a copy instead and drop the copy afterwards: `node scripts/e2e/snapshot.js backup <copy>`, then `DB_NAME=<copy> node scripts/e2e/outline-sk.e2e.js`.
 
 `E2E_PDF_DIR=<folder>` also saves every PDF the run generated, one subfolder per student, to check them by eye.
 
@@ -95,7 +95,7 @@ DB_NAME=sistem-skripsi-wd-local-e2e-konsultasi node scripts/e2e/konsultasi-skrip
 DROP DATABASE `sistem-skripsi-wd-local-e2e-konsultasi`;
 ```
 
-Use a fresh copy for every run. `E2E_PDF_DIR=<folder>` saves the kartu PDFs. Takes about 3 minutes. The copy has no foreign keys.
+Use a fresh copy for every run. `E2E_PDF_DIR=<folder>` saves the kartu PDFs. Takes about 3 minutes.
 
 ## Fixtures
 
@@ -150,3 +150,19 @@ Then the 10 second limit on waiting for a connection (`src/db.js`). The test loc
 `KNOWN BUG` in the output is something else: MySQL can refuse one of two students whose brand-new pengajuan gets its system files at the same moment (`ER_LOCK_DEADLOCK`, a 500). Those requests are sent again one by one. Remove `mayDeadlock` from the test once that is fixed.
 
 Not covered: the workflows themselves (wrong order, wrong person, bad input), and six requests for the same student.
+
+# E2E: several people at the same moment in disposisi and SK Penulisan
+
+`simultaneous.e2e.js` sends six actions at once and checks that MySQL refuses none of them with a deadlock (`ER_LOCK_DEADLOCK`, a 500), that no two letters get the same number, and that the rows written match the answers. **It only runs on a copy of the dev DB**, and the copy must have its foreign keys (`snapshot.js` keeps them since 2026-12-17): part of these deadlocks come from the locks foreign keys take.
+
+```bash
+node scripts/e2e/snapshot.js backup sistem-skripsi-wd-local-e2e-serentak
+DB_NAME=sistem-skripsi-wd-local-e2e-serentak node scripts/e2e/simultaneous.e2e.js
+DROP DATABASE `sistem-skripsi-wd-local-e2e-serentak`;   # in MySQL
+```
+
+Takes about 3 minutes. Each case runs 8 rounds (`E2E_ROUNDS` to change): a deadlock needs the right timing, so use more rounds (e.g. 40) after changing a lock. Students `E2E0031`-`E2E0036` (INF) and `E2E0041`-`E2E0046` (BD); the state before each round is set with SQL.
+
+Covers: disposisi submit with and without surat pengantar, mixed, and in two prodi; resubmit that newly needs a surat pengantar; Kaprodi approvals; all three together; students submitting their SK; SK VERIFY in one prodi, in two prodi, and while disposisi are sent. Two SKs of one prodi can't both get the number they printed, so a 409 is allowed there.
+
+Not covered: Pengajuan Sidang and later steps, SK init (Halaman Persetujuan), the SK Penulisan Skripsi bridge.

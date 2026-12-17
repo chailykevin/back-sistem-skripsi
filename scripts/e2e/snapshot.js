@@ -1,4 +1,4 @@
-// node snapshot.js backup <dstSchema>   — copies every table of DB_NAME (structure + rows) into dstSchema
+// node snapshot.js backup <dstSchema>   — copies every table of DB_NAME (structure, foreign keys, rows) into dstSchema
 // node snapshot.js restore <srcSchema>  — replaces the rows of every DB_NAME table that exists in srcSchema
 // node snapshot.js verify <otherSchema> — compares row counts and a checksum per table
 const path = require("path");
@@ -21,8 +21,11 @@ const [mode, other] = process.argv.slice(2);
     const [[exists]] = await c.query(`SELECT COUNT(*) n FROM information_schema.schemata WHERE schema_name=?`, [other]);
     if (exists.n) throw new Error(`${other} already exists; refusing to overwrite`);
     await c.query(`CREATE DATABASE \`${other}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+    await c.query(`USE \`${other}\``);
     for (const t of await tablesOf(live)) {
-      await c.query(`CREATE TABLE \`${other}\`.\`${t}\` LIKE \`${live}\`.\`${t}\``);
+      // Not CREATE TABLE ... LIKE, which drops the foreign keys: their locks are part of what the suites test.
+      const [[ddl]] = await c.query(`SHOW CREATE TABLE \`${live}\`.\`${t}\``);
+      await c.query(ddl["Create Table"]);
       const list = (await colsOf(live, t)).join(",");
       await c.query(`INSERT INTO \`${other}\`.\`${t}\` (${list}) SELECT ${list} FROM \`${live}\`.\`${t}\``);
     }

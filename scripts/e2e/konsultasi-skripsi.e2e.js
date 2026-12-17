@@ -710,7 +710,12 @@ async function run() {
   section("A: SK Penulisan Skripsi of an ex-Seminar student not issued yet");
   {
     const before = await stateOf(A);
-    await q(`INSERT INTO pengajuan_sk_skripsi_lanjutan (skripsi_id, seminar_sidang_id, status, judul_seminar, judul_skripsi) VALUES (?, 0, 'WAITING_SEKRETARIAT', ?, ?)`, [A.skripsiId, A.judul, A.judul]);
+    // A has no Seminar sidang to point at, and nothing here reads it.
+    const conn = await pool.getConnection();
+    await conn.query("SET FOREIGN_KEY_CHECKS = 0");
+    await conn.query(`INSERT INTO pengajuan_sk_skripsi_lanjutan (skripsi_id, seminar_sidang_id, status, judul_seminar, judul_skripsi) VALUES (?, 0, 'WAITING_SEKRETARIAT', ?, ?)`, [A.skripsiId, A.judul, A.judul]);
+    await conn.query("SET FOREIGN_KEY_CHECKS = 1");
+    conn.release();
     const res = await review(t1, finalA.id, { decisionStatus: "ACCEPTED", catatanKartu: "Disetujui" });
     expectRes("the last acceptance still goes through -> 200", res, 200);
     const text = pdfText(Buffer.from((await kartuOf(A)).file_content ?? "", "base64"));
