@@ -264,7 +264,7 @@ exports.listForKaprodi = async (req, res, next) => {
       : null;
 
     const pagination = parsePagination(req.query);
-    const { rows: outlines, totalItems } = await outlineService.listOutlinesForKaprodi({
+    const { rows: outlines, totalItems, summary } = await outlineService.listOutlinesForKaprodi({
       programStudiIds,
       status,
       q,
@@ -280,6 +280,7 @@ exports.listForKaprodi = async (req, res, next) => {
         programStudiList: prodiRows,
         outlines,
       },
+      summary,
     };
     if (pagination.enabled) {
       response.pagination = buildPagination({ ...pagination, totalItems });

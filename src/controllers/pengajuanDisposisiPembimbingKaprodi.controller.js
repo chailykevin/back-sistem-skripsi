@@ -2,6 +2,7 @@
 const db = require("../db");
 const { insertNotification } = require("../utils/notify");
 const { parsePagination, listResponse } = require("../utils/pagination");
+const { upsertFileByType } = require("../services/disposisiFile.service");
 const dosenBimbingProdiService = require("../services/dosenBimbingProdi.service");
 const path = require("path");
 const {
@@ -117,27 +118,6 @@ async function generateFormulirDoc(data) {
     );
 
   return Buffer.from(outputBuffer).toString("base64");
-}
-
-async function upsertFileByType(
-  conn,
-  pengajuanDisposisiPembimbingId,
-  fileType,
-  fileContent,
-  fileName,
-) {
-  await conn.query(
-    `DELETE FROM pengajuan_disposisi_pembimbing_file
-     WHERE pengajuan_disposisi_pembimbing_id = ? AND file_type = ?`,
-    [pengajuanDisposisiPembimbingId, fileType],
-  );
-
-  await conn.query(
-    `INSERT INTO pengajuan_disposisi_pembimbing_file (
-       pengajuan_disposisi_pembimbing_id, file_type, file_content, file_name
-     ) VALUES (?, ?, ?, ?)`,
-    [pengajuanDisposisiPembimbingId, fileType, fileContent, fileName],
-  );
 }
 
 const digest = (value) =>
@@ -278,6 +258,8 @@ exports.listForKaprodi = async (req, res, next) => {
       where.push("(m.nama LIKE ? OR m.npm LIKE ? OR o.judul LIKE ?)");
       params.push(searchValue, searchValue, searchValue);
     }
+    const summaryWhere = where.join(" AND ");
+    const summaryParams = [...params];
     if (status) {
       where.push("pj.status = ?");
       params.push(status);
@@ -346,8 +328,22 @@ exports.listForKaprodi = async (req, res, next) => {
       }
     }
 
+    const [[summaryRow]] = await db.query(
+      `SELECT
+         COUNT(*) AS total,
+         SUM(pj.status = 'SUBMITTED' AND ${notEnded("o")}) AS menunggu,
+         SUM(pj.status = 'APPROVED') AS selesai
+       ${listFrom} WHERE ${summaryWhere}`,
+      summaryParams,
+    );
+    const summary = {
+      total: Number(summaryRow.total) || 0,
+      menungguKaprodi: Number(summaryRow.menunggu) || 0,
+      selesai: Number(summaryRow.selesai) || 0,
+    };
+
     pagination.totalItems = Number(countRow.total);
-    return listResponse(res, { rows, pagination });
+    return listResponse(res, { rows, pagination, extra: { summary } });
   } catch (err) {
     next(err);
   }

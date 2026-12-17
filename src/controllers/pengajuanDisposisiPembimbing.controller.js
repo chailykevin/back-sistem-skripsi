@@ -10,6 +10,7 @@ const {
 } = require("../utils/identity");
 const { getCurrentOutlineId } = require("../services/outline.service");
 const { assertAttemptActive, assertNotEnded, isAttemptEnded } = require("../services/akhiriSkripsi.service");
+const { upsertFileByType } = require("../services/disposisiFile.service");
 const { formulirEarlyWarnings } = require("../services/disposisiFormulir.service");
 const { NO_PROBLEMS } = require("../utils/documentChecks");
 const { assertSignatures } = require("../utils/signature");
@@ -64,27 +65,6 @@ async function generateNomorSkSuratPengantar(conn, programStudiId) {
 }
 
 
-
-async function upsertFileByType(
-  conn,
-  pengajuanDisposisiPembimbingId,
-  fileType,
-  fileContent,
-  fileName,
-) {
-  await conn.query(
-    `DELETE FROM pengajuan_disposisi_pembimbing_file
-     WHERE pengajuan_disposisi_pembimbing_id = ? AND file_type = ?`,
-    [pengajuanDisposisiPembimbingId, fileType],
-  );
-
-  await conn.query(
-    `INSERT INTO pengajuan_disposisi_pembimbing_file (
-       pengajuan_disposisi_pembimbing_id, file_type, file_content, file_name
-     ) VALUES (?, ?, ?, ?)`,
-    [pengajuanDisposisiPembimbingId, fileType, fileContent, fileName],
-  );
-}
 
 // Adds has_file_* flags and file names, never the content: pages download a file on click through
 // GET /:id/files/:fileType, so a read doesn't ship every file as base64.
@@ -1072,6 +1052,14 @@ exports.resubmit = async (req, res, next) => {
         pembimbing2Val && pembimbing2Val.length > 0
           ? pembimbing2Val
           : rows[0].pembimbing2_diajukan_nidn;
+      if (!effectivePembimbing1 || !effectivePembimbing2) {
+        await conn.rollback();
+        txStarted = false;
+        return res.status(400).json({
+          ok: false,
+          message: "Dosen pembimbing 1 dan 2 wajib diisi",
+        });
+      }
       // Compared after the update, so changing only one of them can't make both the same dosen.
       if (effectivePembimbing1 === effectivePembimbing2) {
         await conn.rollback();
