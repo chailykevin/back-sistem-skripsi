@@ -261,6 +261,111 @@ async function createStudent({ npm, nama, prodiId, tahap, sks }) {
   return u.id;
 }
 
+const DISPOSISI_INF_NPMS = ["E2E0003", "E2E0004", "E2E0005", "E2E0006", "E2E0007", "E2E0008"];
+const DISPOSISI_BD_NPM = "E2E0009";
+
+// Regression for the disposisi fixes: concurrent creates (no deadlock), a returned disposisi whose
+// proposed dosen is no longer eligible, a Seminar student who became a Skripsi student, and the
+// list summaries.
+async function disposisiRegression({ kaprodiInf, kaprodiBd, P1, P2 }) {
+  section("disposisi: concurrent creates, ineligible dosen on resubmit, list summary");
+  const kInfToken = await tokenFor(kaprodiInf);
+  const kBdToken = await tokenFor(kaprodiBd);
+  const students = [];
+  for (const npm of DISPOSISI_INF_NPMS) {
+    const uid = await createStudent({ npm, nama: `E2E Disposisi ${npm}`, prodiId: 7, tahap: "SKRIPSI", sks: 143 });
+    students.push({ npm, uid, token: await tokenFor(uid) });
+  }
+  const bdUid = await createStudent({ npm: DISPOSISI_BD_NPM, nama: "E2E Disposisi Seminar", prodiId: 9, tahap: "SEMINAR_BISNIS_DIGITAL", sks: 130 });
+  const bd = { npm: DISPOSISI_BD_NPM, uid: bdUid, token: await tokenFor(bdUid) };
+
+  const acceptOutline = async (S, kToken) => {
+    const created = await api("POST", "/outlines", S.token, { judul: `Judul E2E ${S.npm}`, fileOutline: PDF_B64, fileOutlineName: "x.pdf" });
+    S.outlineId = (await one(`SELECT id FROM outline WHERE npm = ? ORDER BY id DESC LIMIT 1`, [S.npm]))?.id;
+    const accepted = await api("PATCH", `/outlines/${S.outlineId}/review`, kToken, { status: "ACCEPTED" });
+    check(`${S.npm}: outline created and accepted`, created.status === 201 && accepted.status === 200, { created: created.status, accepted: accepted.status });
+  };
+  for (const S of students) await acceptOutline(S, kInfToken);
+  await acceptOutline(bd, kBdToken);
+
+  const npmList = students.map((s) => s.npm);
+  const disposisiBase = (S) => ({ outlineId: S.outlineId, noHp: "081234567890", pembimbing1DiajukanNidn: P1, pembimbing2DiajukanNidn: P2, perluSuratPengantar: false, fileTranskrip: PDF_B64, fileTranskripName: "transkrip.pdf" });
+  const clearDisposisi = async () => {
+    const ids = (await q(`SELECT id FROM pengajuan_disposisi_pembimbing WHERE npm IN (?)`, [npmList])).map((r) => r.id);
+    if (!ids.length) return;
+    await q(`DELETE FROM pengajuan_disposisi_pembimbing_file WHERE pengajuan_disposisi_pembimbing_id IN (?)`, [ids]);
+    await q(`DELETE FROM pengajuan_disposisi_pembimbing WHERE id IN (?)`, [ids]);
+  };
+
+  for (let round = 1; round <= 3; round++) {
+    const res = await Promise.all(students.map((S) => api("POST", "/pengajuan-disposisi-pembimbing", S.token, disposisiBase(S))));
+    check(`round ${round}: six simultaneous disposisi creates all 201`, res.every((r) => r.status === 201), res.map((r) => [r.status, r.message]));
+    const rows = await q(`SELECT id FROM pengajuan_disposisi_pembimbing WHERE npm IN (?)`, [npmList]);
+    check(`round ${round}: six disposisi rows`, rows.length === 6, rows.length);
+    const perRow = await Promise.all(rows.map((r) => count(`SELECT COUNT(*) n FROM pengajuan_disposisi_pembimbing_file WHERE pengajuan_disposisi_pembimbing_id = ? AND file_type = 'TRANSKRIP'`, [r.id])));
+    check(`round ${round}: each has exactly one TRANSKRIP file`, perRow.every((n) => n === 1), perRow);
+    if (round < 3) await clearDisposisi();
+  }
+
+  // Pembimbing 1 stops being eligible for INF while the disposisi waits for a revision.
+  const S = students[0];
+  const disp = await one(`SELECT id FROM pengajuan_disposisi_pembimbing WHERE npm = ?`, [S.npm]);
+  const resubmit = (id, token, body) => api("PATCH", `/pengajuan-disposisi-pembimbing/${id}/resubmit`, token, body);
+  const returned = await api("PATCH", `/pengajuan-disposisi-pembimbing/${disp.id}/review`, kInfToken, { status: "NEED_REVISION", syaratTranskrip: true, catatanKaprodi: "Pilih pembimbing lain" });
+  expectRes("Kaprodi returns the disposisi -> 200", returned, 200);
+  const eligibleRow = await one(`SELECT * FROM dosen_bimbing_prodi WHERE dosen_nidn = ? AND program_studi_id = 7`, [P1]);
+  const other = await one(`SELECT dosen_nidn FROM dosen_bimbing_prodi WHERE program_studi_id = 7 AND dosen_nidn NOT IN (?, ?) LIMIT 1`, [P1, P2]);
+  check("fixture: Pembimbing 1 has an INF row and a third INF dosen exists", !!eligibleRow && !!other, { eligibleRow, other });
+  if (eligibleRow && other) {
+    try {
+      await q(`DELETE FROM dosen_bimbing_prodi WHERE id_dosen_bimbing_prodi = ?`, [eligibleRow.id_dosen_bimbing_prodi]);
+      expectRes("resubmit with the no longer eligible pembimbing -> 400", await resubmit(disp.id, S.token, { pembimbing1DiajukanNidn: P1, pembimbing2DiajukanNidn: P2 }), 400, "tidak tersedia");
+      expectRes("resubmit with another eligible dosen -> 200", await resubmit(disp.id, S.token, { pembimbing1DiajukanNidn: other.dosen_nidn, pembimbing2DiajukanNidn: P2 }), 200);
+      check("disposisi SUBMITTED again", (await one(`SELECT status FROM pengajuan_disposisi_pembimbing WHERE id = ?`, [disp.id])).status === "SUBMITTED");
+    } finally {
+      const cols = Object.keys(eligibleRow);
+      await q(`INSERT IGNORE INTO dosen_bimbing_prodi (${cols.join(", ")}) VALUES (?)`, [cols.map((c) => eligibleRow[c])]);
+    }
+  }
+
+  // A Seminar student whose KRS became Skripsi has no proposed pembimbing to fall back on.
+  const seminarBase = { outlineId: bd.outlineId, noHp: "081234567800", perluSuratPengantar: false, fileTranskrip: PNG_B64, fileTranskripName: "dpa.png", fileKtm: PNG_B64, fileKtmName: "ktm.png" };
+  expectRes("Seminar disposisi create -> 201", await api("POST", "/pengajuan-disposisi-pembimbing", bd.token, seminarBase), 201);
+  const bdDisp = await one(`SELECT id FROM pengajuan_disposisi_pembimbing WHERE npm = ?`, [bd.npm]);
+  expectRes("Kaprodi BD returns the Seminar disposisi -> 200", await api("PATCH", `/pengajuan-disposisi-pembimbing/${bdDisp.id}/review`, kBdToken, { status: "NEED_REVISION", syaratTranskrip: true, catatanKaprodi: "Perbaiki" }), 200);
+  await q(`UPDATE mahasiswa SET tahap_tugas_akhir = 'SKRIPSI' WHERE npm = ?`, [bd.npm]);
+  expectRes("resubmit without pembimbing after the tahap became SKRIPSI -> 400", await resubmit(bdDisp.id, bd.token, { noHp: "081234567801" }), 400, "wajib diisi");
+  expectRes("resubmit with two eligible dosen -> 200", await resubmit(bdDisp.id, bd.token, { pembimbing1DiajukanNidn: P1, pembimbing2DiajukanNidn: P2, fileTranskrip: PDF_B64, fileTranskripName: "transkrip.pdf" }), 200);
+
+  // List summaries: same filters, not the status filter and not the page.
+  const prodiIds = (await q(`SELECT p.id FROM program_studi p JOIN users u ON u.staff_usr_id = p.kaprodi_staff_usr_id WHERE u.id = ?`, [kaprodiInf])).map((r) => r.id);
+  const latest = `INNER JOIN (SELECT npm, MAX(id) AS max_id FROM outline GROUP BY npm) latest ON latest.npm = o.npm AND latest.max_id = o.id`;
+  const wantOutline = await one(
+    `SELECT COUNT(*) total, COALESCE(SUM(o.status = 'SUBMITTED'), 0) menunggu, COALESCE(SUM(o.status = 'ACCEPTED'), 0) selesai
+     FROM outline o INNER JOIN mahasiswa m ON m.npm = o.npm ${latest} WHERE m.program_studi_id IN (?)`,
+    [prodiIds],
+  );
+  const wantDisposisi = await one(
+    `SELECT COUNT(*) total,
+            COALESCE(SUM(pj.status = 'SUBMITTED' AND NOT EXISTS (SELECT 1 FROM pengakhiran_skripsi pk WHERE pk.outline_id = o.id)), 0) menunggu,
+            COALESCE(SUM(pj.status = 'APPROVED'), 0) selesai
+     FROM pengajuan_disposisi_pembimbing pj INNER JOIN outline o ON o.id = pj.outline_id INNER JOIN mahasiswa m ON m.npm = pj.npm
+     WHERE m.program_studi_id IN (?)`,
+    [prodiIds],
+  );
+  const asSummary = (w) => ({ total: Number(w.total), menungguKaprodi: Number(w.menunggu), selesai: Number(w.selesai) });
+  for (const [name, url, want] of [
+    ["outlines", "/outlines", asSummary(wantOutline)],
+    ["disposisi", "/pengajuan-disposisi-pembimbing", asSummary(wantDisposisi)],
+  ]) {
+    const paged = await api("GET", `${url}?page=1&limit=2`, kInfToken);
+    check(`${name}: summary equals the direct counts`, paged.status === 200 && JSON.stringify(paged.body?.summary) === JSON.stringify(want), { got: paged.body?.summary, want });
+    check(`${name}: summary numbers are JS numbers`, Object.values(paged.body?.summary ?? {}).every((v) => typeof v === "number"));
+    const filtered = await api("GET", `${url}?page=1&limit=2&status=NEED_REVISION`, kInfToken);
+    check(`${name}: summary unchanged with the status filter`, JSON.stringify(filtered.body?.summary) === JSON.stringify(want), { got: filtered.body?.summary, want });
+  }
+}
+
 async function run() {
   // ---------- fixtures ----------
   section("fixtures");
@@ -301,6 +406,10 @@ async function run() {
   const B = { key: "B", label: "BD/Seminar", npm: "E2E0002", prodi: 9, kaprodi: kaprodiBd, jenisSk: "SEMINAR_BISNIS_DIGITAL", kode: "Skep-BD701", seminar: true, judul: "Analisis Strategi Pemasaran Digital melalui Media Sosial terhadap Keputusan Pembelian Konsumen pada UMKM Kuliner di Kota Pontianak" };
   A.uid = await createStudent({ npm: A.npm, nama: "E2E Mahasiswa Skripsi", prodiId: 7, tahap: "SKRIPSI", sks: 143 });
   B.uid = await createStudent({ npm: B.npm, nama: "E2E Mahasiswa Seminar", prodiId: 9, tahap: "SEMINAR_BISNIS_DIGITAL", sks: 130 });
+  for (const npm of [...DISPOSISI_INF_NPMS, DISPOSISI_BD_NPM]) {
+    const stale = await count(`SELECT COUNT(*) n FROM outline WHERE npm = ?`, [npm]);
+    if (stale) throw new Error(`${npm} already has outlines: restore the backup before re-running`);
+  }
   for (const S of [A, B]) {
     const stale = await count(`SELECT COUNT(*) n FROM outline WHERE npm = ?`, [S.npm]);
     if (stale) throw new Error(`${S.npm} already has outlines: restore the backup before re-running`);
@@ -829,6 +938,8 @@ async function run() {
   }
 
   if (process.env.E2E_PDF_DIR) await savePdfs([A, B], process.env.E2E_PDF_DIR);
+
+  await disposisiRegression({ kaprodiInf, kaprodiBd, P1, P2 });
 
   // ---------- concurrency smoke ----------
   section("concurrency smoke (connection pool, limit 3)");
