@@ -412,6 +412,7 @@ exports.issue = async (req, res, next) => {
     ]);
 
     const now = new Date();
+    // The FOR UPDATE above, this transaction's first read, also locked the prodi (see lockProgramStudi).
     const nomorSurat = await nextNomorSk(conn, {
       programStudiId: row.program_studi_id,
       jenisSk: JENIS.SKRIPSI,

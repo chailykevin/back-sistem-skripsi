@@ -142,7 +142,6 @@ exports.upsert = async (req, res, next) => {
       jenisSk,
       year: tahun,
       month: bulan,
-      lock: true,
     });
     if (terbit > 0) {
       await conn.rollback();
@@ -198,7 +197,6 @@ exports.remove = async (req, res, next) => {
       jenisSk: row.jenis_sk,
       year: row.tahun,
       month: row.bulan,
-      lock: true,
     });
     if (terbit > 0) {
       await conn.rollback();

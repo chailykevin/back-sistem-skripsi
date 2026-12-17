@@ -1,5 +1,6 @@
 const { BULAN_ROMAWI } = require("../utils/dates");
 const { JENIS, requireJenis } = require("./sidangScope.service");
+const { lockProgramStudi } = require("../utils/locks");
 
 const KODE_SURAT_BY_JENIS = {
   [JENIS.SKRIPSI]: "Skep-Skripsi",
@@ -8,10 +9,8 @@ const KODE_SURAT_BY_JENIS = {
 
 // How many SKs of this counter the system issued for a prodi in a month. Skep-Skripsi counts regular
 // Skripsi SKs and the SK Skripsi issued through the Seminar bridge, so both share one sequence;
-// Skep-BD701 counts Seminar SKs only. `lock` makes the counts locking reads (FOR SHARE) so, after
-// the prodi row lock, they see numbers committed while we waited.
-async function countIssuedSk(queryable, { programStudiId, jenisSk, year, month, lock = false }) {
-  const forShare = lock ? "FOR SHARE" : "";
+// Skep-BD701 counts Seminar SKs only. Inside a transaction, call lockProgramStudi first (see there).
+async function countIssuedSk(queryable, { programStudiId, jenisSk, year, month }) {
   const [[{ seq }]] = await queryable.query(
     `SELECT COUNT(*) AS seq
      FROM pengajuan_sk_penelitian psk
@@ -20,8 +19,7 @@ async function countIssuedSk(queryable, { programStudiId, jenisSk, year, month, 
        AND psk.jenis_sk = ?
        AND psk.nomor_surat IS NOT NULL
        AND YEAR(psk.completed_at) = ?
-       AND MONTH(psk.completed_at) = ?
-     ${forShare}`,
+       AND MONTH(psk.completed_at) = ?`,
     [programStudiId, jenisSk, year, month],
   );
   let total = Number(seq);
@@ -33,8 +31,7 @@ async function countIssuedSk(queryable, { programStudiId, jenisSk, year, month, 
        WHERE s.program_studi_id = ?
          AND l.nomor_surat IS NOT NULL
          AND YEAR(l.completed_at) = ?
-         AND MONTH(l.completed_at) = ?
-       ${forShare}`,
+         AND MONTH(l.completed_at) = ?`,
       [programStudiId, year, month],
     );
     total += Number(seqLanjutan);
@@ -43,15 +40,11 @@ async function countIssuedSk(queryable, { programStudiId, jenisSk, year, month, 
 }
 
 // The month's first number (sk_nomor_awal, set by Admin for the launch month), 1 by default.
-// `lock` for the same reason as countIssuedSk: a plain read would use the issuer's older snapshot
-// and miss a starting number Admin saved while the issuer was rendering its other documents.
-async function getNomorAwal(queryable, { programStudiId, jenisSk, year, month, lock = false }) {
-  const forShare = lock ? "FOR SHARE" : "";
+async function getNomorAwal(queryable, { programStudiId, jenisSk, year, month }) {
   const [[row]] = await queryable.query(
     `SELECT nomor_awal FROM sk_nomor_awal
      WHERE program_studi_id = ? AND tahun = ? AND bulan = ? AND jenis_sk = ?
-     LIMIT 1
-     ${forShare}`,
+     LIMIT 1`,
     [programStudiId, year, month, jenisSk],
   );
   return row ? Number(row.nomor_awal) : 1;
@@ -63,19 +56,17 @@ function formatNomorSk({ seq, fakultasKode, prodiKode, jenisSk, year, month }) {
 
 // Next SK Penunjukan Pembimbing number for a prodi this month:
 // `{seq:03}/{fakultas.kode}/{program_studi.kode}/{Skep-Skripsi|Skep-BD701}/{bulan_romawi}/{tahun}`,
-// seq = SKs issued this month + the month's starting number. Locking the prodi row serializes
-// concurrent issuers; a plain count would use the transaction's older snapshot and hand out a
-// duplicate number.
+// seq = SKs issued this month + the month's starting number. The caller must have called
+// lockProgramStudi before its first plain SELECT: the lock taken here alone comes too late for the
+// snapshot, and the count would hand out a duplicate number.
 async function nextNomorSk(conn, { programStudiId, jenisSk, fakultasKode, prodiKode, date = new Date() }) {
   requireJenis(jenisSk);
   const year = date.getFullYear();
   const month = date.getMonth() + 1;
 
-  await conn.query(`SELECT id FROM program_studi WHERE id = ? FOR UPDATE`, [
-    programStudiId,
-  ]);
-  const issued = await countIssuedSk(conn, { programStudiId, jenisSk, year, month, lock: true });
-  const nomorAwal = await getNomorAwal(conn, { programStudiId, jenisSk, year, month, lock: true });
+  await lockProgramStudi(conn, programStudiId);
+  const issued = await countIssuedSk(conn, { programStudiId, jenisSk, year, month });
+  const nomorAwal = await getNomorAwal(conn, { programStudiId, jenisSk, year, month });
 
   return formatNomorSk({ seq: issued + nomorAwal, fakultasKode, prodiKode, jenisSk, year, month });
 }

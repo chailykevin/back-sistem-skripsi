@@ -54,21 +54,9 @@ const { mimeFromFileName } = require("../utils/mime");
 const { UPLOAD_RULES, validateUpload } = require("../utils/upload");
 const { getSkSubmissionPeriod } = require("../services/outlineSubmissionPeriod.service");
 const { assertAttemptActive, assertNotEnded, isAttemptEnded } = require("../services/akhiriSkripsi.service");
+const { lockProgramStudi } = require("../utils/locks");
 
 const MIME_PDF = "application/pdf";
-
-async function insertGeneratedFile(conn, skId, fileType, fileName, content) {
-  await conn.query(
-    `DELETE FROM pengajuan_sk_penelitian_files WHERE pengajuan_sk_penelitian_id = ? AND file_type = ?`,
-    [skId, fileType],
-  );
-  await conn.query(
-    `INSERT INTO pengajuan_sk_penelitian_files
-       (pengajuan_sk_penelitian_id, file_type, file_name, mime_type, file_content, source, status)
-     VALUES (?, ?, ?, ?, ?, 'GENERATED', 'VERIFIED')`,
-    [skId, fileType, fileName, MIME_PDF, Buffer.from(content).toString("base64")],
-  );
-}
 
 const digest = (value) =>
   value == null ? null : crypto.createHash("sha1").update(String(value)).digest("hex");
@@ -424,6 +412,8 @@ async function findUnverifiedRequiredFiles(queryable, skId) {
   return REQUIRED_FILE_TYPES.filter((t) => statusByType[t] !== "VERIFIED");
 }
 
+// Only DELETE when there is a file to replace: a DELETE that matches nothing locks the end of the index,
+// so two SKs getting their first files at once deadlock.
 async function upsertSkFile(
   conn,
   skPenelitianId,
@@ -434,10 +424,16 @@ async function upsertSkFile(
   source,
   status = "SUBMITTED",
 ) {
-  await conn.query(
-    `DELETE FROM pengajuan_sk_penelitian_files WHERE pengajuan_sk_penelitian_id = ? AND file_type = ?`,
+  const [existing] = await conn.query(
+    `SELECT id FROM pengajuan_sk_penelitian_files WHERE pengajuan_sk_penelitian_id = ? AND file_type = ? LIMIT 1`,
     [skPenelitianId, fileType],
   );
+  if (existing.length > 0) {
+    await conn.query(
+      `DELETE FROM pengajuan_sk_penelitian_files WHERE pengajuan_sk_penelitian_id = ? AND file_type = ?`,
+      [skPenelitianId, fileType],
+    );
+  }
   await conn.query(
     `INSERT INTO pengajuan_sk_penelitian_files
        (pengajuan_sk_penelitian_id, file_type, file_name, mime_type, file_content, source, status)
@@ -1103,6 +1099,7 @@ exports.reviewSkPenelitian = async (req, res, next) => {
         jenisSk,
         now,
         nomorSurat,
+        programStudiId: inputs.kartu.program_studi_id,
         fingerprint: skInputsFingerprint(inputs, jenisSk),
         files: await renderSkDocuments(inputs, { jenisSk, now, nomorSurat }),
       };
@@ -1119,6 +1116,7 @@ exports.reviewSkPenelitian = async (req, res, next) => {
       `SELECT * FROM pengajuan_sk_penelitian WHERE outline_id = ? LIMIT 1 FOR UPDATE`,
       [outlineId],
     );
+    if (prepared) await lockProgramStudi(conn, prepared.programStudiId);
     const sk = skRows[0] ?? null;
     if (!sk) {
       await conn.rollback();
@@ -1252,7 +1250,16 @@ exports.reviewSkPenelitian = async (req, res, next) => {
     );
 
     for (const file of prepared.files) {
-      await insertGeneratedFile(conn, sk.id, file.fileType, file.fileName, file.buffer);
+      await upsertSkFile(
+        conn,
+        sk.id,
+        file.fileType,
+        file.fileName,
+        MIME_PDF,
+        Buffer.from(file.buffer).toString("base64"),
+        "GENERATED",
+        "VERIFIED",
+      );
     }
 
     const [[skripsiSource]] = await conn.query(
