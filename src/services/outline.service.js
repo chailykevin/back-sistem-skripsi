@@ -335,10 +335,6 @@ async function listOutlinesForKaprodi({
   const where = ["m.program_studi_id IN (?)"];
   const params = [programStudiIds];
 
-  if (status) {
-    where.push("o.status = ?");
-    params.push(status);
-  }
   if (q) {
     const searchValue = `%${q}%`;
     where.push("(o.judul LIKE ? OR m.nama LIKE ? OR m.npm LIKE ?)");
@@ -351,6 +347,13 @@ async function listOutlinesForKaprodi({
   if (periodeAkademik) {
     where.push("o.cohort_periode_akademik = ?");
     params.push(periodeAkademik);
+  }
+
+  const summaryWhereSql = `WHERE ${where.join(" AND ")}`;
+  const summaryParams = [...params];
+  if (status) {
+    where.push("o.status = ?");
+    params.push(status);
   }
 
   const whereSql = `WHERE ${where.join(" AND ")}`;
@@ -402,7 +405,31 @@ async function listOutlinesForKaprodi({
     dataParams,
   );
 
-  return { rows, totalItems: Number(countRow.total) };
+  const [[summaryRow]] = await db.query(
+    `SELECT
+       COUNT(*) AS total,
+       SUM(o.status = 'SUBMITTED') AS menunggu,
+       SUM(o.status = 'ACCEPTED') AS selesai
+     FROM outline o
+     INNER JOIN mahasiswa m ON m.npm = o.npm
+     INNER JOIN (
+       SELECT npm, MAX(id) AS max_id
+       FROM outline
+       GROUP BY npm
+     ) latest ON latest.npm = o.npm AND latest.max_id = o.id
+     ${summaryWhereSql}`,
+    summaryParams,
+  );
+
+  return {
+    rows,
+    totalItems: Number(countRow.total),
+    summary: {
+      total: Number(summaryRow.total) || 0,
+      menungguKaprodi: Number(summaryRow.menunggu) || 0,
+      selesai: Number(summaryRow.selesai) || 0,
+    },
+  };
 }
 
 async function isOutlineInProdi(id, programStudiIds) {
