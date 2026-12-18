@@ -166,3 +166,24 @@ Takes about 3 minutes. Each case runs 8 rounds (`E2E_ROUNDS` to change): a deadl
 Covers: disposisi submit with and without surat pengantar, mixed, and in two prodi; resubmit that newly needs a surat pengantar; Kaprodi approvals; all three together; students submitting their SK; SK VERIFY in one prodi, in two prodi, and while disposisi are sent. Two SKs of one prodi can't both get the number they printed, so a 409 is allowed there.
 
 Not covered: Pengajuan Sidang and later steps, SK init (Halaman Persetujuan), the SK Penulisan Skripsi bridge.
+
+# E2E: Konsultasi Outline
+
+`konsultasi-outline.e2e.js` tests Konsultasi Outline from the moment Kaprodi approved the disposisi up to the SK auto-submit. **It only runs on a copy of the dev DB** (with its foreign keys, like `simultaneous.e2e.js`).
+
+```bash
+node scripts/e2e/snapshot.js backup sistem-skripsi-wd-local-e2e-konsultasi-outline
+DB_NAME=sistem-skripsi-wd-local-e2e-konsultasi-outline node scripts/e2e/konsultasi-outline.e2e.js
+DROP DATABASE `sistem-skripsi-wd-local-e2e-konsultasi-outline`;   # in MySQL
+```
+
+Use a fresh copy for every run (the students are created once). Takes about 3 minutes with the default 8 rounds. `E2E_ROUNDS` repeats the same-moment cases (use 40 or more after changing a lock), `CASE=<regex>` runs only the same-moment cases whose name matches (the other sections always run), `E2E_PDF_DIR=<folder>` saves the kartu and Halaman Persetujuan. Students `E2E0051`-`E2E0056` (INF) and `E2E0061` (BD); the state before each case is set with SQL.
+
+Covers:
+1. Title change approved by both pembimbing: bad proposals (too short, no reason, same title, 256 characters) write nothing; a decision is required while a proposal waits; one pending at a time; Pembimbing 1 refused with 409 when the title changed since the proposal; the new title on the outline, kartu and Halaman Persetujuan; the SK with its 5 files; the student's notifications; nothing accepted after the end.
+2. Title rejected by Pembimbing 1 with Perlu Revisi, a new proposal after that, the final acceptance with the SK window closed, then SK init once it opens; a reviewer file and who may download it (Kaprodi of another prodi, another student and Sekretariat may not); the Kaprodi detail lists it.
+3. Wrong person (the other pembimbing, the student, Kaprodi), another student's upload and detail, another prodi's Kaprodi, six bad reviews, double clicks on Lanjut, upload and Diterima.
+4. Kaprodi ends the attempt while a file waits for review: the review is refused; the student is not in "Perlu Saya Review" and that list agrees with the badge; monitoring keeps the row as ended and not reviewable; both detail pages say `isEnded`.
+5. Six students at the same moment (uploads, uploads with a title proposal, Lanjut, Perlu Revisi, Pembimbing 1 uploads, Kaprodi approvals, final acceptances with the SK auto-submit, and mixes of neighbouring students): no deadlock, every answer a success, and the rows match each answer. Whole run: no 500.
+
+Not covered: the PDF text (look at the saved PDFs), a Bisnis Digital student, a missing signature (covered by `outline-sk.e2e.js`).
