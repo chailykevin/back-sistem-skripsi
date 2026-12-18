@@ -805,6 +805,7 @@ exports.getMyDetail = async (req, res, next) => {
         submissions,
         reviews,
         isCompleted: Boolean(kartu.is_completed),
+        isEnded: await isAttemptEnded(db, { outlineId }),
         titleChanges,
         canProposeTitleChange:
           !Number(kartu.is_completed) && !hasPendingTitleChange,
@@ -913,6 +914,9 @@ exports.submitMyOutline = async (req, res, next) => {
         .json({ ok: false, message: "Konsultasi outline sudah selesai" });
     }
 
+    // Plain reads from here on: the outline and kartu locks above already serialise every write on this
+    // kartu. A FOR UPDATE on these index ranges would also lock the gap the neighbouring student's rows
+    // are inserted into, which deadlocks with that student's review (seen 2026-12-17).
     const [stageRows] = await conn.query(
       `SELECT *
        FROM konsultasi_outline_stage
@@ -922,8 +926,7 @@ exports.submitMyOutline = async (req, res, next) => {
            WHEN 'PEMBIMBING_2' THEN 1
            WHEN 'PEMBIMBING_1' THEN 2
            ELSE 3
-         END ASC
-       FOR UPDATE`,
+         END ASC`,
       [kartu.id],
     );
 
@@ -1372,7 +1375,7 @@ exports.listAssignedToLecturer = async (req, res, next) => {
     }
 
     const { stage } = req.query || {};
-    const where = ["s.pembimbing_nidn = ?", "s.current_status = 'SUBMITTED'"];
+    const where = ["s.pembimbing_nidn = ?", "s.current_status = 'SUBMITTED'", notEnded("o")];
     const params = [nidn];
 
     if (stage === "PEMBIMBING_2" || stage === "PEMBIMBING_1") {
@@ -1442,13 +1445,16 @@ exports.listMySupervisedConsultations = async (req, res, next) => {
          k.is_completed,
          k.completed_at,
          k.created_at,
-         k.updated_at
+         k.updated_at,
+         pk.created_at AS diakhiri_at,
+         pk.alasan AS diakhiri_alasan
        FROM kartu_konsultasi_outline k
        JOIN outline o ON o.id = k.outline_id
        JOIN mahasiswa m ON m.npm = o.npm
        JOIN program_studi ps ON ps.id = o.program_studi_id
        LEFT JOIN dosen d1 ON d1.nidn = o.pembimbing1_nidn
        LEFT JOIN dosen d2 ON d2.nidn = o.pembimbing2_nidn
+       LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = o.id
        WHERE o.pembimbing1_nidn = ? OR o.pembimbing2_nidn = ?
        ORDER BY k.updated_at DESC`,
       [nidn, nidn],
@@ -1514,6 +1520,7 @@ exports.listMySupervisedConsultations = async (req, res, next) => {
           active_submission_no: activeStage?.current_submission_no ?? null,
           active_stage_pembimbing_nidn: activeStage?.pembimbing_nidn ?? null,
           can_review:
+            !k.diakhiri_at &&
             Boolean(activeStage) &&
             activeStage.pembimbing_nidn === nidn &&
             canReviewStageStatus(activeStage.current_status),
@@ -1929,6 +1936,7 @@ exports.getLecturerStageDetail = async (req, res, next) => {
           pembimbing2Nidn: row.kartu_pembimbing2_nidn,
           pembimbing2Nama: row.kartu_pembimbing2_nama,
           isCompleted: Boolean(row.kartu_is_completed),
+          isEnded: await isAttemptEnded(db, { outlineId: row.kartu_outline_id }),
         },
         latestSubmission: submissionRows[0] ?? null,
         submissions: submissionRows,
@@ -2122,13 +2130,14 @@ exports.reviewStageByLecturer = async (req, res, next) => {
       });
     }
 
+    // Plain reads (no FOR UPDATE) for the rest: the outline, kartu and stage locks above serialise this
+    // kartu, and range locks here would deadlock with a neighbouring student's upload (see submitMyOutline).
     const [subRows] = await conn.query(
       `SELECT id, submission_no
        FROM konsultasi_outline_submission
        WHERE konsultasi_outline_stage_id = ?
        ORDER BY submission_no DESC
-       LIMIT 1
-       FOR UPDATE`,
+       LIMIT 1`,
       [stageId],
     );
     const latestSubmission = subRows[0] ?? null;
@@ -2166,8 +2175,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
       `SELECT *
        FROM usulan_perubahan_judul
        WHERE outline_id = ? AND status = ?
-       LIMIT 1
-       FOR UPDATE`,
+       LIMIT 1`,
       [
         stageOutlineId,
         stage.stage === "PEMBIMBING_2"
@@ -2323,8 +2331,7 @@ exports.reviewStageByLecturer = async (req, res, next) => {
         `SELECT id
          FROM konsultasi_outline_stage
          WHERE kartu_konsultasi_outline_id = ? AND stage = 'PEMBIMBING_1'
-         LIMIT 1
-         FOR UPDATE`,
+         LIMIT 1`,
         [stage.kartu_id],
       );
       if (p1Rows.length === 0) {
