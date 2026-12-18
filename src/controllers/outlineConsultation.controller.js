@@ -1577,12 +1577,11 @@ exports.listForKaprodi = async (req, res, next) => {
       params.push(String(periodeAkademik));
     }
 
-    if (
+    // A waiting stage/status filter leaves ended attempts out; done after the summary, which counts
+    // every row of the prodi/search/cohort filters regardless of stage, status and page.
+    const hidesEnded =
       STAGE_FILTERS.includes(stage) ||
-      ["WAITING_SUBMISSION", "SUBMITTED", "NEED_REVISION"].includes(status)
-    ) {
-      where.push(notEnded("o"));
-    }
+      ["WAITING_SUBMISSION", "SUBMITTED", "NEED_REVISION"].includes(status);
 
     const [kartuRows] = await db.query(
       `SELECT
@@ -1619,7 +1618,12 @@ exports.listForKaprodi = async (req, res, next) => {
     );
 
     if (kartuRows.length === 0) {
-      return res.json({ ok: true, data: [] });
+      pagination.totalItems = 0;
+      return listResponse(res, {
+        rows: [],
+        pagination,
+        extra: { summary: { total: 0, sedangBerjalan: 0, perluRevisi: 0, selesai: 0 } },
+      });
     }
 
     const kartuIds = kartuRows.map((row) => row.kartu_id);
@@ -1646,30 +1650,40 @@ exports.listForKaprodi = async (req, res, next) => {
       stageMap.get(stageRow.kartu_konsultasi_outline_id).push(stageRow);
     }
 
-    const rows = kartuRows
-      .map((kartu) => {
-        const stages = stageMap.get(kartu.kartu_id) ?? [];
-        const resolved = resolveActiveStage(
-          stages,
-          Boolean(kartu.is_completed),
-        );
-        return {
-          ...kartu,
-          active_stage_id: resolved.stageRow?.id ?? null,
-          active_stage: resolved.activeStage,
-          active_status: resolved.activeStatus,
-          active_submission_no:
-            resolved.stageRow?.current_submission_no ?? null,
-          stages,
-        };
-      })
-      .filter((row) => matchesActiveFilter(row, stage, status));
+    const allRows = kartuRows.map((kartu) => {
+      const stages = stageMap.get(kartu.kartu_id) ?? [];
+      const resolved = resolveActiveStage(
+        stages,
+        Boolean(kartu.is_completed),
+      );
+      return {
+        ...kartu,
+        active_stage_id: resolved.stageRow?.id ?? null,
+        active_stage: resolved.activeStage,
+        active_status: resolved.activeStatus,
+        active_submission_no:
+          resolved.stageRow?.current_submission_no ?? null,
+        stages,
+      };
+    });
+
+    const summary = { total: allRows.length, sedangBerjalan: 0, perluRevisi: 0, selesai: 0 };
+    for (const row of allRows) {
+      if (Number(row.is_completed) === 1) summary.selesai += 1;
+      else if (!row.diakhiri_at) summary.sedangBerjalan += 1;
+      if (!row.diakhiri_at && row.active_status === "NEED_REVISION") summary.perluRevisi += 1;
+    }
+
+    const rows = allRows.filter(
+      (row) =>
+        (!hidesEnded || !row.diakhiri_at) && matchesActiveFilter(row, stage, status),
+    );
 
     pagination.totalItems = rows.length;
     const pageRows = pagination.enabled
       ? rows.slice(pagination.offset, pagination.offset + pagination.limit)
       : rows;
-    return listResponse(res, { rows: pageRows, pagination });
+    return listResponse(res, { rows: pageRows, pagination, extra: { summary } });
   } catch (err) {
     next(err);
   }
