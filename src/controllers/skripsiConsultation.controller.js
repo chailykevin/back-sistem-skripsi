@@ -17,7 +17,7 @@ const {
 const {
   generateKartuPenulisanSkripsiFTI,
 } = require("../services/generateKartuPenulisanSkripsiFTI.js");
-const { assertAttemptActive, assertNotEnded, notEndedSkripsi } = require("../services/akhiriSkripsi.service");
+const { assertAttemptActive, assertNotEnded, isAttemptEnded } = require("../services/akhiriSkripsi.service");
 const { getStudentNpm, getLecturerNidn, getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity");
 const {
   assertSignatures,
@@ -720,6 +720,7 @@ exports.getMyDetail = async (req, res, next) => {
         submissions,
         reviews,
         isCompleted: Boolean(kartu.is_completed),
+        isEnded: await isAttemptEnded(db, { skripsiId }),
         jenis,
         pausedForSeminar: isPausedForSeminar(jenis, stages),
       },
@@ -1551,6 +1552,7 @@ exports.getLecturerStageDetail =async (req, res, next) => {
           pembimbing2Nidn: row.pembimbing2_nidn,
           pembimbing2Nama: row.pembimbing2_nama,
           isCompleted: Boolean(row.is_completed),
+          isEnded: await isAttemptEnded(db, { skripsiId: row.skripsi_id }),
         },
         latestSubmission: submissions[0] ?? null,
         submissions,
@@ -1581,13 +1583,15 @@ exports.listMySupervisedConsultations = async (req, res, next) => {
          k.is_completed, k.completed_at, k.created_at, k.updated_at,
          m.nama AS nama_mahasiswa, ps.nama AS program_studi_nama,
          sk.judul AS judul_skripsi,
-         d1.nama AS pembimbing1_nama, d2.nama AS pembimbing2_nama
+         d1.nama AS pembimbing1_nama, d2.nama AS pembimbing2_nama,
+         pk.created_at AS diakhiri_at, pk.alasan AS diakhiri_alasan
        FROM kartu_konsultasi_skripsi k
        JOIN skripsi sk ON sk.id = k.skripsi_id
        JOIN mahasiswa m ON m.npm = sk.npm
        JOIN program_studi ps ON ps.id = sk.program_studi_id
        LEFT JOIN dosen d1 ON d1.nidn = sk.pembimbing1_nidn
        LEFT JOIN dosen d2 ON d2.nidn = sk.pembimbing2_nidn
+       LEFT JOIN pengakhiran_skripsi pk ON pk.outline_id = sk.outline_id
        WHERE sk.pembimbing1_nidn = ? OR sk.pembimbing2_nidn = ?
        ORDER BY k.updated_at DESC`,
       [nidn, nidn],
@@ -1638,6 +1642,7 @@ exports.listMySupervisedConsultations = async (req, res, next) => {
         active_status: resolved.activeStatus,
         active_submission_no: activeStage?.current_submission_no ?? null,
         can_review:
+          !k.diakhiri_at &&
           Boolean(activeStage) &&
           activeStage.pembimbing_nidn === nidn &&
           canReviewStageStatus(activeStage.current_status),
@@ -1692,12 +1697,11 @@ exports.listForKaprodi = async (req, res, next) => {
       params.push(String(periodeAkademik));
     }
 
-    if (
+    // A waiting stage/status filter leaves ended attempts out; done after the summary, which counts
+    // every row of the prodi/search/cohort filters regardless of stage, status and page.
+    const hidesEnded =
       ["PEMBIMBING_2", "PEMBIMBING_1"].includes(stage) ||
-      ["WAITING_SUBMISSION", "SUBMITTED", "NEED_REVISION"].includes(status)
-    ) {
-      where.push(notEndedSkripsi("sk"));
-    }
+      ["WAITING_SUBMISSION", "SUBMITTED", "NEED_REVISION"].includes(status);
 
     const [kartuRows] = await db.query(
       `SELECT
@@ -1730,7 +1734,12 @@ exports.listForKaprodi = async (req, res, next) => {
     );
 
     if (kartuRows.length === 0) {
-      return res.json({ ok: true, data: [] });
+      pagination.totalItems = 0;
+      return listResponse(res, {
+        rows: [],
+        pagination,
+        extra: { summary: { total: 0, sedangBerjalan: 0, selesai: 0 } },
+      });
     }
 
     const kartuIds = kartuRows.map((r) => r.kartu_id);
@@ -1762,7 +1771,14 @@ exports.listForKaprodi = async (req, res, next) => {
       };
     });
 
+    const summary = { total: rows.length, sedangBerjalan: 0, selesai: 0 };
+    for (const row of rows) {
+      if (Number(row.is_completed) === 1) summary.selesai += 1;
+      else if (!row.diakhiri_at) summary.sedangBerjalan += 1;
+    }
+
     const filteredRows = rows.filter((row) => {
+      if (hidesEnded && row.diakhiri_at) return false;
       if (stage && ["PEMBIMBING_2", "PEMBIMBING_1"].includes(stage) && row.active_stage !== stage) return false;
       if (status && ["WAITING_SUBMISSION", "SUBMITTED", "NEED_REVISION", "CONTINUE", "ACCEPTED"].includes(status) && row.active_status !== status) return false;
       return true;
@@ -1771,7 +1787,7 @@ exports.listForKaprodi = async (req, res, next) => {
     const pageRows = pagination.enabled
       ? filteredRows.slice(pagination.offset, pagination.offset + pagination.limit)
       : filteredRows;
-    return listResponse(res, { rows: pageRows, pagination });
+    return listResponse(res, { rows: pageRows, pagination, extra: { summary } });
   } catch (err) {
     next(err);
   }

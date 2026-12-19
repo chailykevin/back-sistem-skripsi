@@ -14,10 +14,13 @@ async function upsertSystemFile(conn, pengajuanSidangId, fileType, row) {
   ) {
     return;
   }
-  await conn.query(
-    `DELETE FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ? AND file_type = ?`,
-    [pengajuanSidangId, fileType],
-  );
+  // A DELETE that matches nothing gap-locks the end of the index, so two new pengajuan deadlock.
+  if (current) {
+    await conn.query(
+      `DELETE FROM pengajuan_sidang_files WHERE pengajuan_sidang_id = ? AND file_type = ?`,
+      [pengajuanSidangId, fileType],
+    );
+  }
   await conn.query(
     `INSERT INTO pengajuan_sidang_files
        (pengajuan_sidang_id, file_type, file_name, mime_type, file_content, source, status)
