@@ -217,8 +217,94 @@ async function run() {
   await scenario("six last acceptances, BD Bab 3", () => bd.map((S) => ({ S, prepare: prep("BAB_3", "P1_SUBMITTED"), act: diterima, final: true })), { rounds: Math.min(ROUNDS, 6) });
   await scenario("last acceptances mixed INF and BD", () => [0, 1, 2].flatMap((k) => [{ S: inf[k], prepare: prep("BAB_5", "P1_SUBMITTED"), act: diterima, final: true }, { S: bd[k], prepare: prep("BAB_3", "P1_SUBMITTED"), act: diterima, final: true }]), { rounds: Math.min(ROUNDS, 6) });
 
+  await bridgeIssueDuringBab45({ S: bd[0], P1, P2, u1, u2, t1, t2, reset, kartu });
+
   section("whole run");
   const errors = serverLog().match(/\[error [A-Z0-9]+\][^\n]*/g) ?? [];
   if (errors.length) console.log(errors.join("\n"));
   check("no 500 in the whole run", count500 === 0 && errors.length === 0, { count500, errors: errors.slice(0, 5) });
+}
+
+// A Bisnis Digital student past the Seminar does Bab 4-5 while Sekretariat issues the SK Penulisan Skripsi
+// (the bridge). The two used to lock rows in opposite order (a 500 for the student or pembimbing), and a Bab 5
+// acceptance during the issue stored the kartu without the SK number for good.
+async function bridgeIssueDuringBab45({ S, t1, t2, reset, kartu }) {
+  if (process.env.CASE && !new RegExp(process.env.CASE).test("Terbitkan SK Penulisan Skripsi")) return;
+  const { execFileSync } = require("child_process");
+  const os = require("os");
+  // `pdftotext -v` exits 99 when it is installed; only ENOENT means it isn't (same lookup as konsultasi-skripsi.e2e.js).
+  const pdftotext = ["pdftotext", "C:/Program Files/Git/mingw64/bin/pdftotext.exe"].find((bin) => {
+    try { execFileSync(bin, ["-v"], { stdio: "ignore" }); return true; } catch (err) { return err.code !== "ENOENT"; }
+  });
+  const pdfText = (b64) => {
+    const fp = path.join(os.tmpdir(), `e2e-bridge-${process.pid}.pdf`);
+    fs.writeFileSync(fp, Buffer.from(b64, "base64"));
+    try { return execFileSync(pdftotext, [fp, "-"]).toString().replace(/\s+/g, " "); } finally { fs.rmSync(fp, { force: true }); }
+  };
+  const sekretariat = (await one(`SELECT u.id FROM users u JOIN user_roles ur ON ur.user_id = u.id AND ur.is_active = 1 JOIN roles r ON r.id = ur.role_id AND r.code = 'SEKRETARIAT' WHERE u.is_active = 1 ORDER BY u.id LIMIT 1`))?.id;
+  if (!check("a Sekretariat user", sekretariat)) return;
+  const tS = await tokenFor(sekretariat);
+
+  async function bridgeState(bab, state) {
+    await q(`DELETE FROM pengajuan_sk_skripsi_lanjutan WHERE skripsi_id = ?`, [S.skripsiId]);
+    await q(`DELETE FROM sidang WHERE skripsi_id = ?`, [S.skripsiId]);
+    await reset(S);
+    const psId = await insert("pengajuan_sidang", { skripsi_id: S.skripsiId, jenis: "SEMINAR_BISNIS_DIGITAL", status: "COMPLETED", ujian_ke: 1 });
+    const sdId = await insert("sidang", { skripsi_id: S.skripsiId, pengajuan_sidang_id: psId, jenis: "SEMINAR_BISNIS_DIGITAL", status: "COMPLETED", hasil_sidang: "JUDUL_DITERIMA" });
+    const { judul } = await one(`SELECT judul FROM skripsi WHERE id = ?`, [S.skripsiId]);
+    await insert("pengajuan_sk_skripsi_lanjutan", { skripsi_id: S.skripsiId, seminar_sidang_id: sdId, status: "WAITING_SEKRETARIAT", judul_seminar: judul, judul_skripsi: judul });
+    await kartu(S, bab, state);
+  }
+  const issue = () => api("POST", `/sk-skripsi-lanjutan/${S.skripsiId}/issue`, tS, {});
+  const acts = {
+    "upload Bab 4": ["BAB_4", "P2_WAITING", () => api("POST", `/skripsi-consultations/${S.skripsiId}/submissions`, S.token, { fileContent: FILE, fileName: "bab.pdf" })],
+    "Lanjut Bab 4": ["BAB_4", "P2_SUBMITTED", () => api("POST", `/lecturer/skripsi-consultations/${S.s2}/reviews`, t2, { decisionStatus: "CONTINUE", catatanKartu: "Lanjut" })],
+    "Diterima Bab 5": ["BAB_5", "P1_SUBMITTED", () => api("POST", `/lecturer/skripsi-consultations/${S.s1}/reviews`, t1, { decisionStatus: "ACCEPTED", catatanKartu: "Diterima" })],
+  };
+  const changed = (r) => r.status === 409 && /berubah saat sedang diproses/.test(r.message ?? "");
+  // > 0: issue first, the other action that many ms later; < 0: the other way round.
+  const delays = [-1200, -600, -200, 0, 200, 600, 1200];
+
+  for (const [name, [bab, state, act]] of Object.entries(acts)) {
+    section(`Terbitkan SK Penulisan Skripsi during ${name}`);
+    let deadlocks = 0;
+    const bad = [], wrongKartu = [];
+    let retried = 0;
+    for (const d of delays) {
+      await bridgeState(bab, state);
+      const logStart = serverLog().length;
+      let [rI, rA] = await Promise.all([
+        (async () => { if (d < 0) await new Promise((r) => setTimeout(r, -d)); return issue(); })(),
+        (async () => { if (d > 0) await new Promise((r) => setTimeout(r, d)); return act(); })(),
+      ]);
+      await new Promise((r) => setTimeout(r, 50));
+      deadlocks += (serverLog().slice(logStart).match(/ER_LOCK_DEADLOCK/g) ?? []).length;
+      // "Data ... berubah" asks the user to try again; it may only happen to the Bab 5 pair, whose card
+      // printed the SK as it was before the other request finished.
+      const first = { issue: rI.status, [name]: rA.status };
+      if (changed(rI) && name === "Diterima Bab 5") { retried++; rI = await issue(); }
+      if (changed(rA) && name === "Diterima Bab 5") { retried++; rA = await act(); }
+      if (rI.status !== 200) bad.push({ delay: d, issue: rI });
+      if (rA.status >= 300) bad.push({ delay: d, [name]: rA });
+      if (name === "Diterima Bab 5" && rI.status === 200 && rA.status === 200 && pdftotext) {
+        const { nomor_surat } = await one(`SELECT nomor_surat FROM pengajuan_sk_skripsi_lanjutan WHERE skripsi_id = ?`, [S.skripsiId]);
+        const k = await one(`SELECT is_completed, file_content FROM kartu_konsultasi_skripsi WHERE skripsi_id = ?`, [S.skripsiId]);
+        const f = await one(`SELECT f.file_content FROM pengajuan_sidang_files f JOIN pengajuan_sidang p ON p.id = f.pengajuan_sidang_id WHERE p.skripsi_id = ? AND p.jenis = 'SKRIPSI' AND f.file_type = 'KARTU_KONSULTASI_SKRIPSI'`, [S.skripsiId]);
+        const kartuOk = Number(k.is_completed) === 1 && pdfText(k.file_content).includes(nomor_surat);
+        const draftOk = Boolean(f) && pdfText(f.file_content).includes(nomor_surat);
+        if (!kartuOk || !draftOk) wrongKartu.push({ delay: d, nomor_surat, kartuOk, draftOk, first });
+      }
+    }
+    summary.push({ name: `Terbitkan SK during ${name}`, sent: delays.length * 2, deadlocks, other: bad.length });
+    check("nobody is refused by a deadlock", deadlocks === 0, { deadlocks });
+    check("both succeed (after one retry where asked)", bad.length === 0, bad.slice(0, 3));
+    if (name === "Diterima Bab 5") {
+      console.log(`  (${retried} "berubah" answers retried)`);
+      if (pdftotext) check("the stored kartu and the Sidang draft's kartu print the issued SK number", wrongKartu.length === 0, wrongKartu);
+      else console.log("  SKIP kartu text check (pdftotext not found)");
+    }
+  }
+  await q(`DELETE FROM pengajuan_sk_skripsi_lanjutan WHERE skripsi_id = ?`, [S.skripsiId]);
+  await q(`DELETE FROM sidang WHERE skripsi_id = ?`, [S.skripsiId]);
+  await reset(S);
 }
