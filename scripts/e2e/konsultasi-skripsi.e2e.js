@@ -836,6 +836,52 @@ async function run() {
     expectRes("the student can still read it -> 200", await api("GET", S.base, S.token), 200);
   }
 
+  section("C: ended while a file waits for review (reads)");
+  {
+    const stC = await stageOf(C, "BAB_1", "PEMBIMBING_2");
+    check("the file still waits for Pembimbing 2 (SUBMITTED)", stC.st === "SUBMITTED", stC);
+    const list = (await api("GET", "/lecturer/skripsi-consultations", t2)).data ?? [];
+    const rowC = list.find((x) => x.npm === C.npm);
+    check("pembimbing list keeps the row, marked ended and not reviewable", !!rowC && rowC.can_review === false && !!rowC.diakhiri_at && rowC.diakhiri_alasan === "DIBATALKAN", rowC);
+    const rowA = list.find((x) => x.npm === A.npm);
+    check("an active attempt has no diakhiri_at", !!rowA && rowA.diakhiri_at === null, rowA);
+    const pending = (await api("GET", "/lecturer/pending-actions", t2)).data;
+    check("the pending badge does not count the ended attempt", Number(pending.skripsiConsultation) === list.filter((x) => x.can_review && x.active_status === "SUBMITTED").length, { badge: pending.skripsiConsultation });
+    const det = (await api("GET", `/lecturer/skripsi-consultations/${stC.id}`, t2)).data;
+    check("lecturer stage detail: kartu.isEnded true", det?.kartu?.isEnded === true, det?.kartu);
+    check("student detail: isEnded true", (await api("GET", C.base, C.token)).data?.isEnded === true);
+    check("a non-ended student has isEnded false", (await api("GET", A.base, A.token)).data?.isEnded === false);
+    const stA = await stageOf(A, "BAB_5", "PEMBIMBING_1");
+    check("lecturer stage detail of an active attempt: kartu.isEnded false", (await api("GET", `/lecturer/skripsi-consultations/${stA.id}`, t1)).data?.kartu?.isEnded === false);
+  }
+
+  section("Kaprodi list: summary over every page");
+  {
+    const prodiIds = (await q(`SELECT id FROM program_studi WHERE kaprodi_staff_usr_id = (SELECT staff_usr_id FROM users WHERE id = ?)`, [kaprodiInf])).map((r) => r.id);
+    const kartuWhere = `FROM kartu_konsultasi_skripsi k JOIN skripsi sk ON sk.id = k.skripsi_id WHERE sk.program_studi_id IN (?)`;
+    const endedWhere = `EXISTS (SELECT 1 FROM pengakhiran_skripsi pk WHERE pk.outline_id = sk.outline_id)`;
+    const expected = {
+      total: await count(`SELECT COUNT(*) n ${kartuWhere}`, [prodiIds]),
+      sedangBerjalan: await count(`SELECT COUNT(*) n ${kartuWhere} AND k.is_completed = 0 AND NOT ${endedWhere}`, [prodiIds]),
+      selesai: await count(`SELECT COUNT(*) n ${kartuWhere} AND k.is_completed = 1`, [prodiIds]),
+    };
+    const get = (qs) => api("GET", `/kaprodi/skripsi-consultations${qs}`, C.kToken);
+    const plain = await get("");
+    check("summary equals direct DB counts", JSON.stringify(plain.body?.summary) === JSON.stringify(expected) && expected.total >= 3, { summary: plain.body?.summary, expected });
+    for (const qs of ["?status=SUBMITTED", "?status=NEED_REVISION", "?stage=PEMBIMBING_2", "?stage=PEMBIMBING_1&status=WAITING_SUBMISSION", "?page=1&limit=1", "?page=2&limit=1", "?limit=2&status=ACCEPTED"]) {
+      const r = await get(qs);
+      check(`summary unchanged by ${qs}`, r.status === 200 && JSON.stringify(r.body?.summary) === JSON.stringify(expected), { status: r.status, summary: r.body?.summary });
+    }
+    const paged = await get("?page=1&limit=1");
+    check("page=1&limit=1 returns one row and the real total", paged.data?.length === 1 && paged.body?.pagination?.totalItems === expected.total, paged.body?.pagination);
+    const waiting = await get("?status=SUBMITTED");
+    check("a waiting-status filter leaves the ended attempt out of data", waiting.status === 200 && !waiting.data.some((x) => x.npm === C.npm) && waiting.data.every((x) => !x.diakhiri_at), waiting.data?.map((x) => x.npm));
+    const all = await get("");
+    check("the unfiltered list keeps the ended attempt, marked", all.data?.some((x) => x.npm === C.npm && !!x.diakhiri_at), all.data?.map((x) => x.npm));
+    const none = await get("?q=zzz-no-such-student");
+    check("an empty result still carries a zero summary", none.status === 200 && none.data?.length === 0 && JSON.stringify(none.body?.summary) === JSON.stringify({ total: 0, sedangBerjalan: 0, selesai: 0 }), none.body);
+  }
+
   // ---------- several people at once ----------
   // startServer gives the backend 3 connections, so 6 requests are enough to find a handler that holds one
   // while asking for another (with the default of 10 they would not be). Last, because such a handler freezes

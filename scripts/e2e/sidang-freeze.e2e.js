@@ -244,13 +244,9 @@ async function run() {
   const notified = async (S, type) => Number((await one(`SELECT COUNT(*) n FROM notifications WHERE user_id = ? AND type = ?`, [S.uid, type])).n) === 1;
 
   // Every action succeeds, because only then is it certain that it reached each of its lookups.
-  // mayDeadlock: attachSidangSystemFiles deletes and inserts the files of a brand-new pengajuan, and MySQL can
-  // refuse one of two students doing that at the same moment (ER_LOCK_DEADLOCK, a 500). That is another bug than
-  // the freeze and comes after the lookups, so those requests are reported and sent again one by one.
   const actions = [
     {
       name: "initKaprodi, new form",
-      mayDeadlock: true,
       setup: () => {},
       send: (S) => api("POST", `/pengajuan-sidang-kaprodi/${S.skripsiId}/init`, S.token),
       status: 201,
@@ -301,7 +297,6 @@ async function run() {
       // Not a state the app makes by itself (the two rows are always completed together), but the only one in
       // which this action looks up the open sidang period, inside its transaction.
       name: "initPengajuanSidang, new draft",
-      mayDeadlock: true,
       setup: (S) => pengajuan(S, "COMPLETED", "VALID"),
       send: (S) => api("POST", `/pengajuan-sidang/${S.skripsiId}/init`, S.token),
       status: 201,
@@ -365,10 +360,6 @@ async function run() {
     // 503: nobody got a connection within the time limit of src/db.js, which is what a freeze looks like with it.
     const answered = res.filter((r) => r.status !== 0 && r.status !== 503).length;
     const deadlocks = (serverLog().slice(logStart).match(/code: 'ER_LOCK_DEADLOCK'/g) ?? []).length;
-    if (a.mayDeadlock && deadlocks && res.filter((r) => r.status === 500).length === deadlocks) {
-      console.log(`  KNOWN BUG ${deadlocks} of ${PEOPLE} refused by a MySQL deadlock (500), sent again one by one`);
-      for (const [i, S] of students.entries()) if (res[i].status === 500) res[i] = await a.send(S);
-    }
     check(`${a.name}: all ${PEOPLE} answered ${a.status} within ${ACTION_TIMEOUT / 1000} s`, res.every((r) => r.status === a.status), res.map((r) => [r.status, r.message]));
 
     const after = await api("GET", "/skripsi/me", otherUser.token, undefined, 10000);
