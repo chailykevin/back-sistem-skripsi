@@ -113,10 +113,31 @@ Every refused step is compared row by row before and after (konsultasi, kartu, s
 6. Bad input: file type, over 10 MB (exactly 10 MB is accepted), file name length, missing or non-text file or note, notes of 5001 and 70000 characters, unknown decisions.
 7. Double click on start, upload, CONTINUE and the last acceptance: one succeeds, one 409, one kartu, one set of drafts.
 8. Akhiri skripsi: uploads, reviews and starting are refused; reading still works.
+   While a file waits for review: the pembimbing list row has `can_review: false` and `diakhiri_at`/`diakhiri_alasan`, the badge doesn't count it, the student detail has `isEnded: true` and the lecturer stage detail `kartu.isEnded: true` (both false for an active attempt).
+   Kaprodi list `summary` (`total`, `sedangBerjalan`, `selesai`) equals direct DB counts and doesn't change with `status`, `stage`, `page` or `limit`; a waiting-status filter leaves ended attempts out of `data`; an empty result still carries a zero summary.
 9. The kartu PDF: names, number, dates, every note and one row per review (needs `pdftotext`, part of Git for Windows; skipped without it), one page for B and two for A.
 10. Six requests at once (uploads, starts, reviews). The backend is started with `DB_CONNECTION_LIMIT=3`, so six are enough to find a handler that holds one connection while asking for another. Whole run: no unexpected 500, no English-looking message.
 
 Not covered: Bab 4-5 of a Bisnis Digital student (needs the Seminar first), a title or review changing *while* the kartu is being rendered, two dosen sharing the Kaprodi's name, the paraf images (look at the saved PDFs).
+
+# E2E: Konsultasi Skripsi, several students at the same moment
+
+`konsultasi-skripsi-simultaneous.e2e.js` has six students act at once in Konsultasi Skripsi and fails on any deadlock (`ER_LOCK_DEADLOCK`) or other 500. **Copy only**, like the other suites: it refuses the `DB_NAME` of `.env` and any name without `e2e` in it. Use a fresh copy per run.
+
+```bash
+node scripts/e2e/snapshot.js backup sistem-skripsi-wd-local-e2e-ks-simultan
+DB_NAME=sistem-skripsi-wd-local-e2e-ks-simultan E2E_ROUNDS=10 node scripts/e2e/konsultasi-skripsi-simultaneous.e2e.js
+```
+
+`E2E_ROUNDS` (default 10) is the number of rounds per scenario (the last-acceptance scenarios run at most 6), `E2E_PORT` defaults to 3101, `CASE=<regex>` runs only the scenarios whose name matches. The backend is started with a pool of 3 connections.
+
+## Fixtures
+
+Twelve students created by the script: INF `E2E0091`-`E2E0096` and Bisnis Digital `E2E0081`-`E2E0086`, each with an active account and signature, an ACCEPTED outline, a COMPLETED SK and a skripsi. Two dosen eligible for INF and BD with a SIMIKO signature are Pembimbing 1 and 2. Before every round the kartu, stages, submissions, reviews and sidang drafts of the students are deleted and rebuilt in the state the scenario needs.
+
+## Covers
+
+Six first uploads for Pembimbing 2, six Lanjut, six Diterima of a middle Bab, uploads and Lanjut of neighbouring students, uploads for Pembimbing 1 and Diterima, revised uploads mixed with Lanjut and Perlu Revisi of both pembimbing, Bisnis Digital uploads and Lanjut in Bab 1-3, and the last acceptances (INF Bab 5, BD Bab 3, and both mixed; they also create the Sidang draft with its system files and the kartu PDF). Each scenario checks: nobody is refused by a deadlock, every answer is a success, the rows written match the answers. Last: no 500 and no `[error XXXXXX]` line in the whole run (those lines are printed). Before the fix in `upsertSystemFile` about half of the last acceptances were refused.
 
 # E2E: server freeze in Pengajuan Sidang, Sidang, Berkas Final
 
@@ -147,7 +168,7 @@ Created with SQL: INF students `E2E0021` to `E2E0026` with Konsultasi Skripsi fi
 
 Then the 10 second limit on waiting for a connection (`src/db.js`). The test locks three outlines, so three requests hold all the connections: other requests get a 503 after 10 seconds, the server log names the action and the user, the three still finish once the lock is gone, and no connection is lost. Because of this limit a freeze shows up as 503s, which the summary counts as `FREEZES`.
 
-`KNOWN BUG` in the output is something else: MySQL can refuse one of two students whose brand-new pengajuan gets its system files at the same moment (`ER_LOCK_DEADLOCK`, a 500). Those requests are sent again one by one. Remove `mayDeadlock` from the test once that is fixed.
+A MySQL deadlock (`ER_LOCK_DEADLOCK`, a 500) between two students whose brand-new pengajuan gets its system files at the same moment used to be tolerated here and sent again; it is fixed (`upsertSystemFile` only deletes a row that exists), so any 500 now fails the run.
 
 Not covered: the workflows themselves (wrong order, wrong person, bad input), and six requests for the same student.
 
