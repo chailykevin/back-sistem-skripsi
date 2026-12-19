@@ -25,7 +25,12 @@ const {
 const {
   generateSuratKeputusanSkripsiFTI,
 } = require("../services/generateSuratKeputusanSkripsiFTI.js");
-const { regenerateCompletedKartu } = require("./skripsiConsultation.controller");
+const {
+  completedKartuFingerprint,
+  prepareCompletedKartuWithIssuedSk,
+  storeFinalKartu,
+} = require("./skripsiConsultation.controller");
+const { lockProgramStudi } = require("../utils/locks");
 
 // Seminar Bisnis Digital → Skripsi bridge (pengajuan_sk_skripsi_lanjutan):
 // WAITING_KAPRODI → (Kaprodi forwards) → WAITING_SEKRETARIAT → (Sekretariat issues SK Skripsi) → COMPLETED.
@@ -310,11 +315,72 @@ exports.forward = async (req, res, next) => {
   }
 };
 
+// Everything the SK prints and every reason to refuse it; read before rendering and again under the locks.
+async function loadIssueInputs(queryable, skripsiId) {
+  const [[row]] = await queryable.query(
+    `SELECT l.id, l.status, l.judul_seminar, l.judul_skripsi,
+            (l.formulir_perubahan_judul_file_content IS NOT NULL) AS has_formulir,
+            sk.npm, sk.program_studi_id, sk.outline_id,
+            m.nama AS nama_mahasiswa,
+            ps.nama AS program_studi_nama, ps.kode AS ps_kode,
+            f.kode AS f_kode, f.dekan_staff_usr_id, ds.nama AS dekan_nama,
+            d1.nama AS pembimbing1_nama, d2.nama AS pembimbing2_nama
+     FROM pengajuan_sk_skripsi_lanjutan l
+     JOIN skripsi sk ON sk.id = l.skripsi_id
+     JOIN mahasiswa m ON m.npm = sk.npm
+     JOIN program_studi ps ON ps.id = sk.program_studi_id
+     LEFT JOIN fakultas f ON f.id = ps.fakultas_id
+     LEFT JOIN staf ds ON ds.usr_id = f.dekan_staff_usr_id
+     LEFT JOIN dosen d1 ON d1.nidn = sk.pembimbing1_nidn
+     LEFT JOIN dosen d2 ON d2.nidn = sk.pembimbing2_nidn
+     WHERE l.skripsi_id = ? LIMIT 1`,
+    [skripsiId],
+  );
+  return row ?? null;
+}
+
+// { status, message } when the SK can't be issued, else null.
+function issueBlock(row) {
+  if (!row) {
+    return { status: 404, message: "Pengajuan SK Penulisan Skripsi tidak ditemukan" };
+  }
+  if (row.status !== "WAITING_SEKRETARIAT") {
+    return {
+      status: 409,
+      message:
+        row.status === "COMPLETED"
+          ? "SK Penulisan Skripsi sudah diterbitkan"
+          : "Pengajuan belum diteruskan oleh Kaprodi",
+    };
+  }
+  // A changed title is only official with the signed Formulir Perubahan Judul (made at the end of
+  // the Seminar revisi); without it nothing is generated.
+  if (row.judul_skripsi != null && row.judul_skripsi !== row.judul_seminar && !row.has_formulir) {
+    return {
+      status: 409,
+      message:
+        "Formulir Perubahan Judul belum tersedia, sehingga SK Penulisan Skripsi belum dapat diterbitkan.",
+    };
+  }
+  if (!row.f_kode || !row.dekan_staff_usr_id) {
+    return { status: 400, message: "Dekan belum dikonfigurasi untuk fakultas ini" };
+  }
+  return null;
+}
+
+function issueFingerprint(row) {
+  return JSON.stringify([
+    row.judul_seminar, row.judul_skripsi, row.npm, row.program_studi_id, row.nama_mahasiswa,
+    row.program_studi_nama, row.ps_kode, row.f_kode, row.dekan_staff_usr_id, row.dekan_nama,
+    row.pembimbing1_nama, row.pembimbing2_nama,
+  ]);
+}
+
 // POST /sk-skripsi-lanjutan/:skripsiId/issue — Sekretariat issues the SK Skripsi (Skep-Skripsi series).
 // Bab 4 and the new title already took effect when the Seminar revisi completed (finishSeminarPhase);
 // the SK only unblocks Pengajuan Sidang Skripsi, so it is attached to a Skripsi draft if Bab 5 made one.
 exports.issue = async (req, res, next) => {
-  const conn = await db.getConnection();
+  let conn = null;
   let txStarted = false;
   try {
     if (!req.user.hasRole("SEKRETARIAT")) {
@@ -329,75 +395,17 @@ exports.issue = async (req, res, next) => {
       return res.status(400).json({ ok: false, message: expected.error });
     }
 
-    await conn.beginTransaction();
-    txStarted = true;
-
-    const [[row]] = await conn.query(
-      `SELECT l.id, l.status, l.judul_seminar, l.judul_skripsi,
-              (l.formulir_perubahan_judul_file_content IS NOT NULL) AS has_formulir,
-              sk.npm, sk.program_studi_id,
-              m.nama AS nama_mahasiswa,
-              ps.nama AS program_studi_nama, ps.kode AS ps_kode,
-              f.kode AS f_kode, f.dekan_staff_usr_id,
-              d1.nama AS pembimbing1_nama, d2.nama AS pembimbing2_nama
-       FROM pengajuan_sk_skripsi_lanjutan l
-       JOIN skripsi sk ON sk.id = l.skripsi_id
-       JOIN mahasiswa m ON m.npm = sk.npm
-       JOIN program_studi ps ON ps.id = sk.program_studi_id
-       LEFT JOIN fakultas f ON f.id = ps.fakultas_id
-       LEFT JOIN dosen d1 ON d1.nidn = sk.pembimbing1_nidn
-       LEFT JOIN dosen d2 ON d2.nidn = sk.pembimbing2_nidn
-       WHERE l.skripsi_id = ? LIMIT 1 FOR UPDATE`,
-      [skripsiId],
-    );
-    if (!row) {
-      await conn.rollback();
-      txStarted = false;
-      return res
-        .status(404)
-        .json({ ok: false, message: "Pengajuan SK Penulisan Skripsi tidak ditemukan" });
+    // Every document is rendered with the pool before any lock is taken: the SK with the previewed
+    // number, and a finished Kartu Penulisan Skripsi again with this SK. The transaction then takes the
+    // real number under the prodi lock and refuses if it differs, or if anything printed changed.
+    const row = await loadIssueInputs(db, skripsiId);
+    const block = issueBlock(row);
+    if (block) {
+      return res.status(block.status).json({ ok: false, message: block.message });
     }
-    if (row.status !== "WAITING_SEKRETARIAT") {
-      await conn.rollback();
-      txStarted = false;
-      return res.status(409).json({
-        ok: false,
-        message:
-          row.status === "COMPLETED"
-            ? "SK Penulisan Skripsi sudah diterbitkan"
-            : "Pengajuan belum diteruskan oleh Kaprodi",
-      });
-    }
-    // A changed title is only official with the signed Formulir Perubahan Judul (made at the end of
-    // the Seminar revisi); without it nothing is generated.
-    if (
-      row.judul_skripsi != null &&
-      row.judul_skripsi !== row.judul_seminar &&
-      !row.has_formulir
-    ) {
-      await conn.rollback();
-      txStarted = false;
-      return res.status(409).json({
-        ok: false,
-        message:
-          "Formulir Perubahan Judul belum tersedia, sehingga SK Penulisan Skripsi belum dapat diterbitkan.",
-      });
-    }
-    if (!row.f_kode || !row.dekan_staff_usr_id) {
-      await conn.rollback();
-      txStarted = false;
-      return res
-        .status(400)
-        .json({ ok: false, message: "Dekan belum dikonfigurasi untuk fakultas ini" });
-    }
-
-    const [[dekan]] = await conn.query(
-      `SELECT nama FROM staf WHERE usr_id = ? LIMIT 1`,
-      [row.dekan_staff_usr_id],
-    );
-    const dekanSignature = await getStaffSignature(conn, row.dekan_staff_usr_id);
+    const dekanSignature = await getStaffSignature(db, row.dekan_staff_usr_id);
     assertSignatures([
-      { role: "Dekan", nama: dekan?.nama, signatureImage: dekanSignature },
+      { role: "Dekan", nama: row.dekan_nama, signatureImage: dekanSignature },
     ]);
     const judul = row.judul_skripsi ?? row.judul_seminar;
     assertDocumentFields("SK Penunjukan Pembimbing", [
@@ -408,18 +416,18 @@ exports.issue = async (req, res, next) => {
       { label: "Judul skripsi", value: judul },
       { label: "Nama pembimbing 1", value: row.pembimbing1_nama },
       { label: "Nama pembimbing 2", value: row.pembimbing2_nama },
-      { label: "Nama Dekan", value: dekan?.nama },
+      { label: "Nama Dekan", value: row.dekan_nama },
     ]);
 
     const now = new Date();
-    // The FOR UPDATE above, this transaction's first read, also locked the prodi (see lockProgramStudi).
-    const nomorSurat = await nextNomorSk(conn, {
+    const numberInput = {
       programStudiId: row.program_studi_id,
       jenisSk: JENIS.SKRIPSI,
       fakultasKode: row.f_kode,
       prodiKode: row.ps_kode,
       date: now,
-    });
+    };
+    const nomorSurat = await previewNomorSk(db, numberInput);
     assertExpectedNomorSk(expected.value, nomorSurat);
     const skBuffer = await generateSuratKeputusanSkripsiFTI({
       nomorSurat,
@@ -428,8 +436,59 @@ exports.issue = async (req, res, next) => {
       pembimbing: { pertama: row.pembimbing1_nama, kedua: row.pembimbing2_nama },
       judulSkripsi: judul,
       tanggal: formatTanggal(now),
-      dekan: { nama: dekan?.nama ?? "", signatureBase64: dekanSignature },
+      dekan: { nama: row.dekan_nama ?? "", signatureBase64: dekanSignature },
     });
+    // Bab 5 may already be accepted (Bab 4–5 run in parallel with this SK): its card was printed with
+    // the SK Penulisan Skripsi number/date blank, so it is printed again with them.
+    const kartu = await prepareCompletedKartuWithIssuedSk(db, skripsiId, {
+      nomorSurat,
+      issuedAt: now,
+    });
+
+    conn = await db.getConnection();
+    await conn.beginTransaction();
+    txStarted = true;
+
+    // The lock order of every write on the attempt: outline first (assertAttemptActive), then the prodi
+    // for the number. A Bab 4–5 upload or review of this student locks outline → kartu → skripsi, so
+    // locking the skripsi or the kartu before the outline here deadlocked with it. By id (from the read
+    // above): a join locking only the outline would fix the snapshot before the wait, and the checks
+    // below would miss a Bab 5 acceptance this request waited for (see assertAttemptActive).
+    await conn.query(`SELECT id FROM outline WHERE id = ? FOR UPDATE`, [row.outline_id]);
+    await lockProgramStudi(conn, row.program_studi_id);
+    await conn.query(
+      `SELECT id FROM pengajuan_sk_skripsi_lanjutan WHERE id = ? FOR UPDATE`,
+      [row.id],
+    );
+    const current = await loadIssueInputs(conn, skripsiId);
+    const blockNow = issueBlock(current);
+    if (blockNow) {
+      await conn.rollback();
+      txStarted = false;
+      return res.status(blockNow.status).json({ ok: false, message: blockNow.message });
+    }
+    const kartuNow = await completedKartuFingerprint(conn, skripsiId);
+    if (
+      issueFingerprint(current) !== issueFingerprint(row) ||
+      kartuNow !== (kartu?.fingerprint ?? null)
+    ) {
+      await conn.rollback();
+      txStarted = false;
+      return res.status(409).json({
+        ok: false,
+        message: "Data SK berubah saat sedang diproses. Silakan muat ulang dan coba lagi.",
+      });
+    }
+
+    const nomorNow = await nextNomorSk(conn, numberInput);
+    if (nomorNow !== nomorSurat) {
+      throw Object.assign(
+        new Error(
+          `Nomor SK berubah dari ${nomorSurat} menjadi ${nomorNow} karena ada SK lain yang diterbitkan lebih dulu. Periksa nomor baru, lalu terbitkan lagi.`,
+        ),
+        { statusCode: 409 },
+      );
+    }
 
     await conn.query(
       `UPDATE pengajuan_sk_skripsi_lanjutan
@@ -448,10 +507,10 @@ exports.issue = async (req, res, next) => {
       ],
     );
 
-    // Bab 5 may already be accepted (Bab 4–5 run in parallel with this SK): its Kartu Penulisan Skripsi
-    // was printed with the SK Penulisan Skripsi number/date blank, so print it again with them, before
-    // the Sidang Skripsi draft picks the kartu up below.
-    await regenerateCompletedKartu(conn, skripsiId, req.user.id);
+    // Before the Sidang Skripsi draft picks the kartu up below.
+    if (kartu) {
+      await storeFinalKartu(conn, kartu.kartuId, kartu.rendered, req.user.id);
+    }
 
     const [[skripsiDraft]] = await conn.query(
       `SELECT id FROM pengajuan_sidang
@@ -490,7 +549,7 @@ exports.issue = async (req, res, next) => {
     } catch (_) {}
     next(err);
   } finally {
-    conn.release();
+    conn?.release();
   }
 };
 

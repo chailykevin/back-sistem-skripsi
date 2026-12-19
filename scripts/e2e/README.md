@@ -118,7 +118,7 @@ Every refused step is compared row by row before and after (konsultasi, kartu, s
 9. The kartu PDF: names, number, dates, every note and one row per review (needs `pdftotext`, part of Git for Windows; skipped without it), one page for B and two for A.
 10. Six requests at once (uploads, starts, reviews). The backend is started with `DB_CONNECTION_LIMIT=3`, so six are enough to find a handler that holds one connection while asking for another. Whole run: no unexpected 500, no English-looking message.
 
-Not covered: Bab 4-5 of a Bisnis Digital student (needs the Seminar first), a title or review changing *while* the kartu is being rendered, two dosen sharing the Kaprodi's name, the paraf images (look at the saved PDFs).
+Not covered: Bab 4-5 of a Bisnis Digital student (needs the Seminar first; only its overlap with the SK Penulisan Skripsi issue is in `konsultasi-skripsi-simultaneous.e2e.js`), a title or review changing *while* the kartu is being rendered, two dosen sharing the Kaprodi's name, the paraf images (look at the saved PDFs).
 
 # E2E: Konsultasi Skripsi, several students at the same moment
 
@@ -138,6 +138,8 @@ Twelve students created by the script: INF `E2E0091`-`E2E0096` and Bisnis Digita
 ## Covers
 
 Six first uploads for Pembimbing 2, six Lanjut, six Diterima of a middle Bab, uploads and Lanjut of neighbouring students, uploads for Pembimbing 1 and Diterima, revised uploads mixed with Lanjut and Perlu Revisi of both pembimbing, Bisnis Digital uploads and Lanjut in Bab 1-3, and the last acceptances (INF Bab 5, BD Bab 3, and both mixed; they also create the Sidang draft with its system files and the kartu PDF). Each scenario checks: nobody is refused by a deadlock, every answer is a success, the rows written match the answers. Last: no 500 and no `[error XXXXXX]` line in the whole run (those lines are printed). Before the fix in `upsertSystemFile` about half of the last acceptances were refused.
+
+Then "Terbitkan SK Penulisan Skripsi during …": a Bisnis Digital student past the Seminar (SQL: a COMPLETED Seminar pengajuan and sidang, a bridge row `WAITING_SEKRETARIAT`) uploads Bab 4, gets Lanjut on Bab 4, or gets Diterima on Bab 5 while Sekretariat issues the SK, the two requests sent 1.2 s / 0.6 s / 0.2 s apart in both orders and together. Checks: no deadlock, both succeed (a "Data … berubah" 409 is retried once, only allowed in the Bab 5 pair), and after the Bab 5 pair the stored kartu and the Sidang Skripsi draft's kartu both print the issued SK number (needs `pdftotext`). Before the 2026-12-19 fix 15 of 42 such pairs gave the student or pembimbing a 500, and 8 of 14 Bab 5 pairs stored the kartu without the SK number.
 
 # E2E: server freeze in Pengajuan Sidang, Sidang, Berkas Final
 

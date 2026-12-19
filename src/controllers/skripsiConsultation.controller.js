@@ -17,7 +17,12 @@ const {
 const {
   generateKartuPenulisanSkripsiFTI,
 } = require("../services/generateKartuPenulisanSkripsiFTI.js");
-const { assertAttemptActive, assertNotEnded, isAttemptEnded } = require("../services/akhiriSkripsi.service");
+const {
+  assertAttemptActive,
+  assertNotEnded,
+  attemptOutlineId,
+  isAttemptEnded,
+} = require("../services/akhiriSkripsi.service");
 const { getStudentNpm, getLecturerNidn, getStaffUsrId, getKaprodiProgramStudiIds } = require("../utils/identity");
 const {
   assertSignatures,
@@ -236,7 +241,13 @@ function buildKartuKonsultasiSkripsiPdfData(kartu, logs, extra = {}) {
   };
 }
 
-async function fetchKartuExtra(queryable, kartuId, skripsiId) {
+// The SK the card prints. The Bab 1–3 card of a Seminar is printed before the Seminar → Skripsi bridge
+// exists and carries the SK Penulisan Proposal. Once the bridge exists the card is the Bab 1–5 Kartu
+// Penulisan Skripsi, which carries the SK Penulisan Skripsi (number and date), left blank until
+// Sekretariat issues it; issuing it prints a finished card again. Decided 2026-12-04.
+// `issuedSk` ({ nomorSurat, issuedAt }) renders the card as if that SK were already issued: the bridge
+// issue renders it before its transaction.
+async function fetchKartuSk(queryable, skripsiId, issuedSk = null) {
   const [[skRow]] = await queryable.query(
     `SELECT psk.nomor_surat, psk.verified_at, psk.jenis_sk
      FROM pengajuan_sk_penelitian psk
@@ -244,12 +255,39 @@ async function fetchKartuExtra(queryable, kartuId, skripsiId) {
      WHERE s.id = ? ORDER BY psk.created_at DESC LIMIT 1`,
     [skripsiId],
   );
+  const [[bridge]] = await queryable.query(
+    `SELECT status, nomor_surat, completed_at
+     FROM pengajuan_sk_skripsi_lanjutan WHERE skripsi_id = ? LIMIT 1`,
+    [skripsiId],
+  );
+  const issued = issuedSk
+    ? { nomor_surat: issuedSk.nomorSurat, completed_at: issuedSk.issuedAt }
+    : bridge?.status === "COMPLETED"
+      ? bridge
+      : null;
+  const hasBridge = Boolean(bridge || issuedSk);
+  const nomorSk = hasBridge ? (issued?.nomor_surat ?? "") : (skRow?.nomor_surat ?? "");
+  const skDate = hasBridge ? issued?.completed_at : skRow?.verified_at;
+  return {
+    jenisSk: skRow?.jenis_sk ?? null,
+    nomorSk,
+    tanggalMulai: skDate ? formatKartuDate(skDate) : "",
+    skBelumTerbit: hasBridge && !issued,
+  };
+}
+
+function kartuSkFingerprint(sk) {
+  return `${sk.nomorSk}|${sk.tanggalMulai}|${sk.skBelumTerbit}`;
+}
+
+async function fetchKartuExtra(queryable, kartuId, skripsiId, issuedSk = null) {
+  const sk = await fetchKartuSk(queryable, skripsiId, issuedSk);
 
   // A student who went through the Seminar (Seminar SK) gets a separate "Selesai Menulis Proposal"
   // date on the card: when Pembimbing 1 accepted Bab 3. Read from the SK, which never changes, not
   // resolveJenis, which switches to SKRIPSI after the bridge.
   let tanggalSelesaiProposal;
-  if (skRow?.jenis_sk === JENIS.SEMINAR_BISNIS_DIGITAL) {
+  if (sk.jenisSk === JENIS.SEMINAR_BISNIS_DIGITAL) {
     const [[bab3Row]] = await queryable.query(
       `SELECT finished_at FROM konsultasi_skripsi_stage
        WHERE kartu_konsultasi_skripsi_id = ? AND chapter_group = 'BAB_3'
@@ -286,24 +324,12 @@ async function fetchKartuExtra(queryable, kartuId, skripsiId) {
     );
   }
 
-  // The Bab 1–3 card of a Seminar is printed before the Seminar → Skripsi bridge exists and carries the
-  // SK Penulisan Proposal. Once the bridge exists the card is the Bab 1–5 Kartu Penulisan Skripsi, which
-  // carries the SK Penulisan Skripsi (number and date), left blank until Sekretariat issues it;
-  // issuing it regenerates a finished card (regenerateCompletedKartu). Decided 2026-12-04.
-  const [[bridge]] = await queryable.query(
-    `SELECT status, nomor_surat, completed_at
-     FROM pengajuan_sk_skripsi_lanjutan WHERE skripsi_id = ? LIMIT 1`,
-    [skripsiId],
-  );
-  const issuedSkSkripsi = bridge?.status === "COMPLETED" ? bridge : null;
-  const nomorSk = bridge ? (issuedSkSkripsi?.nomor_surat ?? "") : (skRow?.nomor_surat ?? "");
-  const skDate = bridge ? issuedSkSkripsi?.completed_at : skRow?.verified_at;
-
   return {
     fakultasNama: psRow?.fakultas_nama ?? "",
-    nomorSk,
-    tanggalMulai: skDate ? formatKartuDate(skDate) : "",
-    skBelumTerbit: Boolean(bridge) && !issuedSkSkripsi,
+    nomorSk: sk.nomorSk,
+    tanggalMulai: sk.tanggalMulai,
+    skBelumTerbit: sk.skBelumTerbit,
+    skFingerprint: kartuSkFingerprint(sk),
     tanggalSelesaiProposal,
     kaprodiNama,
     kaprodiSignature,
@@ -415,6 +441,7 @@ async function prepareFinalKartu(
     ...rendered,
     submissionNo: sub.submission_no,
     reviewsFingerprint,
+    skFingerprint: extra.skFingerprint,
   };
 }
 
@@ -487,22 +514,39 @@ async function storeFinalKartu(conn, kartuId, prepared, generatedByUserId) {
   return { kartuId, fileName: prepared.fileName };
 }
 
-// Re-renders a finished (Bab 1–5) kartu inside the caller's transaction, e.g. when the SK Penulisan
-// Skripsi of an ex-Seminar record is issued after Bab 5 was accepted, so the card prints that SK.
-// Returns null when the kartu isn't finished yet (the Bab 5 acceptance will print the SK itself).
-async function regenerateCompletedKartu(conn, skripsiId, generatedByUserId) {
-  const [[kartu]] = await conn.query(
-    `SELECT * FROM kartu_konsultasi_skripsi
-     WHERE skripsi_id = ? AND is_completed = 1 LIMIT 1 FOR UPDATE`,
+// What a finished kartu prints apart from the SK: its reviews, completion date and title.
+async function completedKartuFingerprint(queryable, skripsiId) {
+  const [[kartu]] = await queryable.query(
+    `SELECT k.id, k.is_completed, k.completed_at, sk.judul
+     FROM kartu_konsultasi_skripsi k JOIN skripsi sk ON sk.id = k.skripsi_id
+     WHERE k.skripsi_id = ? LIMIT 1`,
     [skripsiId],
   );
-  if (!kartu) return null;
-  const logs = await getKartuLogs(conn, kartu.id);
-  const extra = await fetchKartuExtra(conn, kartu.id, skripsiId);
-  const rendered = await renderFinalKartu(conn, kartu, logs, extra);
-  return storeFinalKartu(conn, kartu.id, rendered, generatedByUserId);
+  if (!kartu || Number(kartu.is_completed) !== 1) return null;
+  const reviews = await kartuReviewsFingerprint(queryable, kartu.id);
+  return `${kartu.id}|${reviews}|${new Date(kartu.completed_at).getTime()}|${kartu.judul}`;
 }
-exports.regenerateCompletedKartu = regenerateCompletedKartu;
+
+// When the SK Penulisan Skripsi of an ex-Seminar record is issued after Bab 5 was accepted, the
+// finished (Bab 1–5) card is printed again with that SK. The bridge issue renders it with the pool
+// before its transaction (`issuedSk` = the number and date it will store) and, under its locks, checks
+// with completedKartuFingerprint that nothing printed changed before storing it (storeFinalKartu).
+// Null when the kartu isn't finished: the Bab 5 acceptance prints the SK itself.
+async function prepareCompletedKartuWithIssuedSk(queryable, skripsiId, issuedSk) {
+  const fingerprint = await completedKartuFingerprint(queryable, skripsiId);
+  if (!fingerprint) return null;
+  const [[kartu]] = await queryable.query(
+    `SELECT * FROM kartu_konsultasi_skripsi WHERE skripsi_id = ? LIMIT 1`,
+    [skripsiId],
+  );
+  const logs = await getKartuLogs(queryable, kartu.id);
+  const extra = await fetchKartuExtra(queryable, kartu.id, skripsiId, issuedSk);
+  const rendered = await renderFinalKartu(queryable, kartu, logs, extra);
+  return { kartuId: kartu.id, fingerprint, rendered };
+}
+exports.completedKartuFingerprint = completedKartuFingerprint;
+exports.prepareCompletedKartuWithIssuedSk = prepareCompletedKartuWithIssuedSk;
+exports.storeFinalKartu = storeFinalKartu;
 
 exports.initKartu = async (req, res, next) => {
   let conn = null;
@@ -524,11 +568,12 @@ exports.initKartu = async (req, res, next) => {
         .json({ ok: false, message: "Mahasiswa tidak valid" });
     }
 
+    const outlineId = await attemptOutlineId(db, skripsiId);
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
-    await assertAttemptActive(conn, { skripsiId });
+    await assertAttemptActive(conn, { outlineId });
 
     const [skRows] = await conn.query(
       `SELECT psk.id FROM pengajuan_sk_penelitian psk
@@ -774,11 +819,12 @@ exports.submitMyChapter = async (req, res, next) => {
 
     await assertNotEnded(db, { skripsiId });
 
+    const outlineId = await attemptOutlineId(db, skripsiId);
     conn = await db.getConnection();
     await conn.beginTransaction();
     txStarted = true;
 
-    await assertAttemptActive(conn, { skripsiId });
+    await assertAttemptActive(conn, { outlineId });
 
     const [kartuRows] = await conn.query(
       `SELECT k.* FROM kartu_konsultasi_skripsi k
@@ -1062,9 +1108,10 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     // jenis, the reviewer's signature and the phase-end kartu PDF (see prepareFinalKartu).
     const [[preStage]] = await db.query(
       `SELECT s.id, s.stage, s.chapter_group, s.current_status, s.pembimbing_nidn,
-              s.kartu_konsultasi_skripsi_id AS kartu_id, k.skripsi_id
+              s.kartu_konsultasi_skripsi_id AS kartu_id, k.skripsi_id, sk.outline_id
        FROM konsultasi_skripsi_stage s
        JOIN kartu_konsultasi_skripsi k ON k.id = s.kartu_konsultasi_skripsi_id
+       JOIN skripsi sk ON sk.id = k.skripsi_id
        WHERE s.id = ? AND s.pembimbing_nidn = ?
        LIMIT 1`,
       [stageId, nidn],
@@ -1110,7 +1157,9 @@ exports.reviewStageByLecturer = async (req, res, next) => {
     await conn.beginTransaction();
     txStarted = true;
 
-    await assertAttemptActive(conn, { skripsiId: preStage.skripsi_id });
+    // By outline id (resolved above, before the transaction), so the plain reads below see what a request
+    // this one waited for committed, e.g. the SK Penulisan Skripsi issued while the kartu was rendered.
+    await assertAttemptActive(conn, { outlineId: preStage.outline_id });
 
     await conn.query(
       `SELECT id FROM kartu_konsultasi_skripsi WHERE id = ? FOR UPDATE`,
@@ -1190,12 +1239,16 @@ exports.reviewStageByLecturer = async (req, res, next) => {
         `SELECT judul FROM skripsi WHERE id = ? LIMIT 1`,
         [stage.kartu_skripsi_id],
       );
+      // The SK too: Sekretariat may issue an ex-Seminar record's SK Penulisan Skripsi while the card
+      // is rendered, and the card would then be stored without it for good.
       const unchanged =
         preparedKartu &&
         preparedKartu.submissionNo === latestSubmission.submission_no &&
         preparedKartu.reviewsFingerprint ===
           (await kartuReviewsFingerprint(conn, stage.kartu_id)) &&
-        preparedKartu.judulSkripsi === skripsiRow?.judul;
+        preparedKartu.judulSkripsi === skripsiRow?.judul &&
+        preparedKartu.skFingerprint ===
+          kartuSkFingerprint(await fetchKartuSk(conn, stage.kartu_skripsi_id));
       if (!unchanged) {
         await conn.rollback();
         txStarted = false;

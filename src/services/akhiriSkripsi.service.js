@@ -37,6 +37,10 @@ function notEndedSkripsi(skripsiAlias) {
 // first, which also serialises it against the Akhiri action. Both reads are locking reads, so they
 // see the latest committed data whatever snapshot the transaction already has. Returns the outline
 // id, or null when the outline/skripsi doesn't exist (the caller answers its own 404).
+// Snapshot trap of the { skripsiId } form: `FOR UPDATE OF o` reads skripsi without a lock, which
+// fixes the transaction's snapshot before it waits for the outline, so later plain reads don't see
+// what the request it waited for committed. Where a plain read must be fresh after the wait, resolve
+// the outline before the transaction (attemptOutlineId) and pass { outlineId }.
 async function assertAttemptActive(conn, { outlineId = null, skripsiId = null } = {}) {
   let id = outlineId ? Number(outlineId) : null;
   if (id) {
@@ -60,6 +64,12 @@ async function assertAttemptActive(conn, { outlineId = null, skripsiId = null } 
   );
   if (ended) throw httpError(409, ENDED_MESSAGE);
   return id;
+}
+
+// The outline of a skripsi (never changes). Read it before beginTransaction(), see assertAttemptActive.
+async function attemptOutlineId(queryable, skripsiId) {
+  const [[row]] = await queryable.query(`SELECT outline_id FROM skripsi WHERE id = ? LIMIT 1`, [skripsiId]);
+  return row?.outline_id ?? null;
 }
 
 async function isAttemptEnded(queryable, { outlineId = null, skripsiId = null } = {}) {
@@ -453,6 +463,7 @@ module.exports = {
   notEnded,
   notEndedSkripsi,
   assertAttemptActive,
+  attemptOutlineId,
   isAttemptEnded,
   assertNotEnded,
   getSkValidity,
